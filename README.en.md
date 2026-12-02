@@ -34,7 +34,7 @@ By default, long notes scroll inside a fixed window. In Settings, select “Expa
 - Multiple pages in one window, with independent content, rich formatting, and background per page
 - Each page keeps its own undo (Ctrl+Z) and redo (Ctrl+Y) history while the note is open.
 - Press Ctrl+F to search the current page, or check **All pages** to search every page. Choose a page excerpt to jump to the match. Enter / Shift+Enter moves to the next / previous match in the search field.
-- Press Ctrl+Shift+D in the editor to insert the PC’s local date and time (e.g. 2026/12/02 14:35). Selected text is replaced. One undo restores it.
+- Click the clock button (Insert date and time) on the toolbar or press Ctrl+Shift+D in the editor to insert the PC’s local date and time (e.g. 2026/12/02 14:35). Selected text is replaced. One undo restores it.
 - Clear character formatting and paste as plain text (Ctrl+Shift+V).
 - Every font installed on the PC, with frequently used fonts starred and listed first
 - Five font sizes and ten text colors

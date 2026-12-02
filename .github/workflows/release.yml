@@ -40,7 +40,8 @@ jobs:
         run: |
           [xml]$project = Get-Content src/YtecStickyNote/YtecStickyNote.csproj
           $version = $project.Project.PropertyGroup.Version
-          if ($env:GITHUB_REF_NAME -ne "v$version") {
+          $versionPattern = [regex]::Escape("v$version")
+          if ($env:GITHUB_REF_NAME -cnotmatch "^$versionPattern(-r[1-9][0-9]*)?$") {
             throw "Tag $env:GITHUB_REF_NAME does not match application version v$version"
           }
 

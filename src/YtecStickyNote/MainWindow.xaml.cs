@@ -457,6 +457,7 @@ public partial class MainWindow : Window
     private void InsertTimestamp_Executed(object sender, ExecutedRoutedEventArgs e)
     {
         if (!CanMutatePersistedState || Editor.IsReadOnly) return;
+        Editor.Focus();
         using (Editor.DeclareChangeBlock())
         {
             Editor.Selection.Text = DateTime.Now.ToString("yyyy/MM/dd HH:mm", CultureInfo.InvariantCulture);
@@ -1135,6 +1136,7 @@ public partial class MainWindow : Window
     {
         var canMutate = CanMutatePersistedState;
         Editor.IsReadOnly = !canMutate;
+        InsertTimestampButton.CommandTarget = Editor;
         foreach (var control in new Control[]
                  {
                      BoldButton, ItalicButton, UnderlineButton, StrikeButton, CenterAlignButton, BulletButton,

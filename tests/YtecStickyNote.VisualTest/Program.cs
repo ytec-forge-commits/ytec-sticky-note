@@ -20,7 +20,7 @@ if (args is ["--language-restart", var languageRoot, var step] && int.TryParse(s
     languageStep is >= 1 and <= 3 && Path.GetDirectoryName(Path.GetFullPath(languageRoot)) == Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar) &&
     Path.GetFileName(languageRoot).StartsWith("keisai-language-", StringComparison.Ordinal))
     return EnglishTest.Run(languageRoot, languageStep);
-if (args is ["--manual-images", "en" or "ja"]) return ManualImages.Run(args[1]);
+if (args is ["--manual-images", "en" or "ja"] or ["--manual-images", "en" or "ja", "--test-display", _]) return ManualImages.Run(args[1]);
 if (args is ["--editor-layout", "--test-display", var display]) return VerifyEditorOnDisplay(display);
 if (args is ["--english"]) return EnglishTest.Run();
 System.Globalization.CultureInfo.CurrentUICulture = System.Globalization.CultureInfo.GetCultureInfo("ja-JP");
@@ -271,6 +271,26 @@ static int VerifyEditorOnDisplay(string display)
             if (!new Rect(monitor.WorkX, monitor.WorkY, monitor.WorkWidth, monitor.WorkHeight)
                 .Contains(WindowPlacementService.GetNativeBounds(window)))
                 throw new InvalidOperationException("指定した表示領域から外れています。");
+            VerifyTimestamp(window, editor);
+            Require<Button>(window, "AddPageButton").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            var secondEditor = Require<RichTextBox>(window, "Editor");
+            var run = new Run("aXXb");
+            secondEditor.Document.Blocks.Clear();
+            secondEditor.Document.Blocks.Add(new Paragraph(run));
+            secondEditor.Selection.Select(run.ContentStart.GetPositionAtOffset(1), run.ContentStart.GetPositionAtOffset(3));
+            var stamp = Require<Button>(window, "InsertTimestampButton");
+            stamp.Focus();
+            var before = DateTime.Now;
+            var peer = new System.Windows.Automation.Peers.ButtonAutomationPeer(stamp);
+            ((System.Windows.Automation.Provider.IInvokeProvider)peer).Invoke();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            string Text() => new TextRange(secondEditor.Document.ContentStart, secondEditor.Document.ContentEnd).Text.TrimEnd();
+            string Expected(DateTime time) => "a" + time.ToString("yyyy/MM/dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) + "b";
+            if ((Text() != Expected(before) && Text() != Expected(DateTime.Now)) || !secondEditor.IsKeyboardFocusWithin)
+                throw new InvalidOperationException("Toolbar timestamp did not replace the selection in the active page and return focus.");
+            ApplicationCommands.Undo.Execute(null, secondEditor);
+            if (Text() != "aXXb") throw new InvalidOperationException("Toolbar timestamp could not be undone in one step.");
+            Require<Button>(window, "PreviousPageButton").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
             await VerifyTypingLayout(window, editor);
             await SettingsTest.VerifyAutoGrow(window, editor, root);
             Console.WriteLine($"{display}: editor, bullets, settings and automatic height passed");

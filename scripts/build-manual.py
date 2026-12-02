@@ -536,7 +536,7 @@ def build_story(styles: dict[str, ParagraphStyle]) -> list:
     # 3. Editing
     story.append(Paragraph("文章を書く・整える", styles["page_title"]))
     story.append(Paragraph("書式ツールバー", styles["section"]))
-    story.append(Paragraph("左から太字・斜体・下線・取り消し線、中央揃え、箇条書き、取り消し・やり直し、文字装飾クリア、検索と続きます。フォント・サイズ・文字色の欄はウィンドウ幅に合わせて折り返されます。", styles["body"]))
+    story.append(Paragraph("左から太字・斜体・下線・取り消し線、中央揃え、箇条書き、取り消し・やり直し、文字装飾クリア、検索、日時を挿入する時計ボタンと続きます。フォント・サイズ・文字色の欄はウィンドウ幅に合わせて折り返されます。", styles["body"]))
     story.append(Spacer(1, 4 * mm))
     story.append(
         two_cards(
@@ -572,7 +572,7 @@ def build_story(styles: dict[str, ParagraphStyle]) -> list:
     story.append(bullet("［T×］は選択文字のフォント・サイズ・色・太字などだけを既定へ戻し、箇条書きや中央揃えは維持します。", styles))
     story.append(bullet("Ctrl + Shift + Vは、コピー元の書式を付けず文字と改行だけを貼り付けます。", styles))
     story.append(Spacer(1, 3 * mm))
-    story.append(bullet("本文でCtrl+Shift+Dを押すと、カーソル位置に現在日時を挿入します。選択中の文字は日時に置き換わります。", styles))
+    story.append(bullet("ツールバーの時計ボタン「日付・時刻を挿入」またはCtrl+Shift+Dで、カーソル位置に現在日時を挿入します。選択中の文字は日時に置き換わります。", styles))
     story.append(note_box("取り消し", "ページを切り替えて戻っても、起動中はそのページでCtrl+Z（元に戻す）・Ctrl+Y（やり直す）が使えます。別の付箋を開くと編集履歴はリセットされます。", styles))
     story.append(PageBreak())
 

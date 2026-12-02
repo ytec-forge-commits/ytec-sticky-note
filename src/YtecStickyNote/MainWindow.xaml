@@ -277,6 +277,15 @@
                     <Button x:Name="ClearFormattingButton" Style="{StaticResource FormatActionButtonStyle}" Content="T×" FontSize="12" ToolTip="{x:Static local:UiText.ClearFormatting}" Click="ClearFormattingButton_Click" />
                     <Button x:Name="SearchButton" Style="{StaticResource FormatActionButtonStyle}" Content="⌕" ToolTip="{x:Static local:UiText.FindShortcut}" Click="SearchButton_Click" />
 
+                    <Button x:Name="InsertTimestampButton" Style="{StaticResource FormatActionButtonStyle}"
+                            Command="{x:Static local:MainWindow.InsertTimestampCommand}"
+                            AutomationProperties.Name="{x:Static local:UiText.InsertTimestamp}"
+                            ToolTip="{x:Static local:UiText.InsertTimestampShortcut}">
+                        <Grid Width="18" Height="18">
+                            <Ellipse Stroke="#2E3438" StrokeThickness="1.5" Margin="1" />
+                            <Path Data="M9,4.5 V9 L12.5,11" Stroke="#2E3438" StrokeThickness="1.5" StrokeLineJoin="Round" />
+                        </Grid>
+                    </Button>
                     <Border Width="1" Height="24" Margin="4,4" Background="#283C3C36" />
 
                     <ComboBox x:Name="FontFamilyCombo"
