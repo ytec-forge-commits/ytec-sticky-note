@@ -445,6 +445,8 @@ public static class UiText
         ? "Insert date and time"
         : "日付・時刻を挿入";
 
+    public static string InsertTimestampShortcut => $"{InsertTimestamp} (Ctrl+Shift+D)";
+
     public static string SelectAll => English
         ? "Select all"
         : "すべて選択";

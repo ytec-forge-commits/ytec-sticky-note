@@ -22,7 +22,7 @@ Use the arrows to turn pages. The plus button inserts a page after the current o
 
 Ctrl+F opens Find. Check All pages to search the entire note and choose a page excerpt to jump to its match. Enter and Shift+Enter navigate matches in the search field. F3 and Shift+F3 also navigate while Find is open. Esc closes Find.
 
-Ctrl+Shift+V pastes plain text. Ctrl+Shift+D inserts the PC's current date and time in yyyy/MM/dd HH:mm format. Both replace selected text and can be undone.
+Ctrl+Shift+V pastes plain text. Click the clock button (Insert date and time) on the toolbar or press Ctrl+Shift+D to insert the local date and time at the cursor in yyyy/MM/dd HH:mm format. If text is selected, the timestamp replaces it. Press Ctrl+Z once to undo.
 
 Window and notification area
 Use the pin to keep the note on top. Drag the title bar to move it. Choose Position, select a display, and press one of the nine positions to fit the note inside its work area. Keisai remembers up to twelve monitor configurations. If the display setup changes while the picker is open, wait a moment and reopen Position.
