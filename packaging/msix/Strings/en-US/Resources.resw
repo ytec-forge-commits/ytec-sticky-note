@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <data name="AppDisplayName" xml:space="preserve"><value>Keisai</value></data>
+  <data name="AppDescription" xml:space="preserve"><value>Desktop sticky notes with the feel of a ruled notebook.</value></data>
+</root>

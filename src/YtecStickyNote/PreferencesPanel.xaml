@@ -1,0 +1,38 @@
+<UserControl x:Class="YtecStickyNote.PreferencesPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:YtecStickyNote"
+             Background="#FFFDF8" Language="{x:Static local:UiLanguage.DocumentLanguage}" FontFamily="{StaticResource AppFont}">
+    <StackPanel Margin="20" KeyboardNavigation.TabNavigation="Cycle">
+        <Button x:Name="LanguageButton" Margin="0,0,0,12" HorizontalAlignment="Left" Padding="8,4"
+                Content="{x:Static local:UiLanguage.MenuLabel}" Click="LanguageButton_Click">
+            <Button.ContextMenu>
+                <ContextMenu Opened="LanguageMenu_Opened">
+                    <MenuItem Header="{x:Static local:UiLanguage.AutomaticLabel}" Tag="auto" Click="SelectLanguage_Click"/>
+                    <MenuItem Header="English" Tag="en" Click="SelectLanguage_Click"/>
+                    <MenuItem Header="日本語" Tag="ja" Click="SelectLanguage_Click"/>
+                </ContextMenu>
+            </Button.ContextMenu>
+        </Button>
+        <TextBlock x:Name="LanguageNotice" Visibility="Collapsed"
+                   TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+        <Button x:Name="StorageButton" Margin="0,0,0,12" HorizontalAlignment="Left" Padding="9,3" Content="{x:Static local:UiText.StorageMenu}" Click="StorageButton_Click"
+                Background="#FFFDF8" BorderBrush="#263C3C36" BorderThickness="1" Cursor="Hand">
+            <Button.ContextMenu>
+                <ContextMenu>
+                    <MenuItem x:Name="OpenFolderMenu" Header="{x:Static local:UiText.OpenFolder}"/>
+                    <MenuItem Header="{x:Static local:UiText.ReloadNote}" Click="ReloadStorage_Click"/>
+                    <MenuItem Header="{x:Static local:UiText.CopyAndSwitch}" Click="CopyStorage_Click"/>
+                    <MenuItem Header="{x:Static local:UiText.OpenExisting}" Click="ExistingStorage_Click"/>
+                    <MenuItem Header="{x:Static local:UiText.DefaultFolder}" Click="DefaultStorage_Click"/>
+                    <Separator/>
+                    <MenuItem x:Name="RecoveryMenu" Header="{x:Static local:UiText.ChooseRecovery}" Click="RecoveryStorage_Click"/>
+                    <MenuItem Header="{x:Static local:UiText.OpenHistory}" Click="HistoryStorage_Click"/>
+                </ContextMenu>
+            </Button.ContextMenu>
+        </Button>
+        <CheckBox x:Name="AutoStartCheck" Margin="0,0,0,12" HorizontalAlignment="Left" Content="{x:Static local:UiText.AutoStart}" VerticalAlignment="Center"
+                  ToolTip="{x:Static local:UiText.AutoStartHint}" Cursor="Hand" />
+        <CheckBox x:Name="AutoGrowCheck" Content="{x:Static local:UiText.AutoGrow}"/>
+    </StackPanel>
+</UserControl>

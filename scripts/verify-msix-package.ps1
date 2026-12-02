@@ -72,6 +72,7 @@ try {
     }
 
     $requiredFiles = @(
+        'resources.pri',
         'app\Keisai.exe',
         'app\YTEC-Sticky-Note.dll',
         'assets\StoreLogo.png',
@@ -82,6 +83,7 @@ try {
         'legal\NOTICE',
         'legal\THIRD_PARTY_NOTICES.md',
         'legal\PRIVACY.md',
+        'legal\PRIVACY.en.md',
         'legal\third-party-licenses\component-inventory.json',
         'legal\third-party-licenses\dotnet-10.0.10\LICENSE.txt',
         'legal\third-party-licenses\dotnet-10.0.10\ThirdPartyNotices.txt'

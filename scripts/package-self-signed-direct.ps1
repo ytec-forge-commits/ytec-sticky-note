@@ -1,9 +1,10 @@
-param(
+﻿param(
     [string]$CertificateSubject = 'CN=Y-TEC',
     [string]$TimestampUrl = 'http://timestamp.digicert.com'
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSEdition -eq 'Desktop') { Add-Type -AssemblyName System.Security }
 . (Join-Path $PSScriptRoot 'windows-sdk-tools.ps1')
 
 $projectRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))

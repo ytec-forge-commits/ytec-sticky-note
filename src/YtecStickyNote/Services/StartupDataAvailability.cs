@@ -12,7 +12,8 @@ public static class StartupDataAvailability
         TimeSpan timeout,
         TimeSpan? stableDuration = null,
         TimeSpan? pollInterval = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? notesDirectory = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(baseDirectory);
         if (timeout <= TimeSpan.Zero)
@@ -32,13 +33,15 @@ public static class StartupDataAvailability
         }
 
         var fullBaseDirectory = Path.GetFullPath(baseDirectory);
+        var defaultDirectory = Path.Combine(fullBaseDirectory, "data");
+        var selectedDirectory = notesDirectory ?? defaultDirectory;
         var stopwatch = Stopwatch.StartNew();
         TimeSpan? readySince = null;
 
         while (stopwatch.Elapsed < timeout)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (TryProbe(fullBaseDirectory))
+            if (TryProbe(fullBaseDirectory, defaultDirectory, selectedDirectory))
             {
                 readySince ??= stopwatch.Elapsed;
                 if (stopwatch.Elapsed - readySince.Value >= requiredStableDuration)
@@ -63,20 +66,35 @@ public static class StartupDataAvailability
         return false;
     }
 
-    private static bool TryProbe(string baseDirectory)
+    private static bool TryProbe(string baseDirectory, string defaultDirectory, string selectedDirectory)
     {
         if (!Directory.Exists(baseDirectory))
         {
             return false;
         }
 
-        var dataDirectory = Path.Combine(baseDirectory, "data");
+        if (!StorageLocationService.SameDirectory(defaultDirectory, selectedDirectory) &&
+            (!File.Exists(Path.Combine(selectedDirectory, "sticky-note.json")) ||
+             !TryProbeDirectory(selectedDirectory, createDirectory: false, ["sticky-note.json"])))
+        {
+            return false;
+        }
+
+        return TryProbeDirectory(defaultDirectory, createDirectory: true,
+            StorageLocationService.SameDirectory(defaultDirectory, selectedDirectory) ? StateFileNames : ["window-state.json"]);
+    }
+
+    private static bool TryProbeDirectory(string dataDirectory, bool createDirectory, string[] fileNames)
+    {
         var probePath = Path.Combine(dataDirectory, $".keisai-startup-probe-{Guid.NewGuid():N}");
         var movedProbePath = probePath + ".moved";
         try
         {
-            Directory.CreateDirectory(dataDirectory);
-            foreach (var fileName in StateFileNames)
+            if (createDirectory)
+            {
+                Directory.CreateDirectory(dataDirectory);
+            }
+            foreach (var fileName in fileNames)
             {
                 var statePath = Path.Combine(dataDirectory, fileName);
                 if (!File.Exists(statePath))
@@ -89,7 +107,7 @@ public static class StartupDataAvailability
                     FileMode.Open,
                     FileAccess.ReadWrite,
                     FileShare.ReadWrite | FileShare.Delete);
-                stateStream.CopyTo(Stream.Null);
+                stateStream.ReadByte();
             }
 
             using (var probeStream = new FileStream(probePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))

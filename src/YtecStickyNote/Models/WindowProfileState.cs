@@ -21,6 +21,9 @@ public sealed class WindowProfile
 
     public double Height { get; set; } = 620;
 
+    // Optional exact desktop pixels for this layout. Older profiles use the WPF coordinates above.
+    public DesktopBounds? DesktopBounds { get; set; }
+
     public WindowStateData ToWindowStateData() => new()
     {
         Left = Left,
@@ -38,3 +41,5 @@ public sealed class WindowProfile
         Height = placement.Height
     };
 }
+
+public sealed record DesktopBounds(int X, int Y, int Width, int Height);

@@ -17,7 +17,7 @@ $projectFile = Join-Path $projectRoot 'src\YtecStickyNote\YtecStickyNote.csproj'
 $appVersion = [string]$projectDefinition.Project.PropertyGroup.Version
 if (-not $PackageVersion) {
     if ($appVersion -notmatch '^(?<major>[1-9]\d*)\.(?<minor>\d+)\.(?<patch>\d+)$') {
-        throw 'Cannot infer the Store version. Specify -PackageVersion (for example, 1.6.0.0).'
+        throw 'Cannot infer the Store version. Specify -PackageVersion (for example, 1.7.0.0).'
     }
     $PackageVersion = "$($Matches.major).$($Matches.minor).$($Matches.patch).0"
 }
@@ -36,6 +36,7 @@ $msixPath = Join-Path $storeRoot "Keisai-$appVersion-store-x64.msix"
 $uploadPath = Join-Path $storeRoot "Keisai-$appVersion-store-x64.msixupload"
 $manifestTemplate = Join-Path $projectRoot 'packaging\msix\AppxManifest.xml.in'
 $assetRoot = Join-Path $projectRoot 'packaging\msix\Assets'
+$makePri = Get-LatestWindowsSdkTool -Name 'makepri.exe'
 $makeAppx = Get-LatestWindowsSdkTool -Name 'makeappx.exe'
 $expectedDisplayName = -join ([char]0x7F6B, [char]0x5F69)
 $dotnetExe = Join-Path $env:USERPROFILE '.dotnet\dotnet.exe'
@@ -66,7 +67,7 @@ try {
     foreach ($assetName in @('StoreLogo.png', 'Square44x44Logo.png', 'Square71x71Logo.png', 'Square150x150Logo.png')) {
         Copy-Item -LiteralPath (Join-Path $assetRoot $assetName) -Destination (Join-Path $stagingPath "assets\$assetName")
     }
-    foreach ($legalFile in @('LICENSE.txt', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'PRIVACY.md', 'CODE_SIGNING_POLICY.md')) {
+    foreach ($legalFile in @('LICENSE.txt', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'PRIVACY.md', 'PRIVACY.en.md', 'CODE_SIGNING_POLICY.md')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot $legalFile) -Destination (Join-Path $stagingPath "legal\$legalFile")
     }
     & (Join-Path $PSScriptRoot 'collect-third-party-licenses.ps1') `
@@ -81,6 +82,9 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $stagingPath 'AppxManifest.xml'), $manifest, [System.Text.UTF8Encoding]::new($false))
 
     if (Test-Path -LiteralPath $msixPath) { Remove-Item -LiteralPath $msixPath -Force }
+    & $makePri new /pr (Join-Path $projectRoot 'packaging\msix\Strings') /cf (Join-Path $projectRoot 'packaging\msix\priconfig.xml') /in $PackageIdentityName /of (Join-Path $stagingPath 'resources.pri') /o
+    if ($LASTEXITCODE -ne 0) { throw 'MakePri failed to index the localized manifest resources.' }
+
     & $makeAppx pack /o /h SHA256 /d $stagingPath /p $msixPath
     if ($LASTEXITCODE -ne 0) { throw 'MakeAppx failed to create the MSIX package.' }
 

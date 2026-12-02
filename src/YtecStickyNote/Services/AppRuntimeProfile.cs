@@ -23,7 +23,9 @@ public sealed record AppRuntimeProfile(
         var packaged = HasPackageIdentity();
         var executableDirectory = Path.GetFullPath(AppContext.BaseDirectory);
         var localStateDirectory = packaged
-            ? ApplicationData.Current.LocalFolder.Path
+            ? AppRuntimeOptions.IsTestMode
+                ? AppRuntimeOptions.PortableDataRootOverride
+                : ApplicationData.Current.LocalFolder.Path
             : null;
         return CreateForTests(packaged, executableDirectory, localStateDirectory, AppRuntimeOptions.PortableDataRootOverride);
     }
@@ -58,7 +60,7 @@ public sealed record AppRuntimeProfile(
         {
             ErrorInsufficientBuffer => true,
             AppModelErrorNoPackage => false,
-            _ => throw new InvalidOperationException($"Windowsパッケージ情報を確認できませんでした（code: {result}）。")
+            _ => throw new InvalidOperationException(UiText.PackageIdentityError(result))
         };
     }
 

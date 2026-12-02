@@ -60,7 +60,7 @@ public sealed class WindowProfileService
                     false,
                     false,
                     false,
-                    $"PC別のウィンドウ位置ファイルを作成できません。{ex.Message}");
+                    UiText.ProfileCreateFailed(ex.Message));
             }
         }
 
@@ -74,7 +74,7 @@ public sealed class WindowProfileService
                     true,
                     false,
                     false,
-                    $"未対応のウィンドウ位置データです（version: {state.Version}）。元ファイルは変更していません。");
+                    UiText.NewerProfile(state.Version));
             }
 
             state.Profiles ??= [];
@@ -85,7 +85,7 @@ public sealed class WindowProfileService
                 true,
                 true,
                 profile is null,
-                null);
+                null, profile?.DesktopBounds);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
         {
@@ -94,11 +94,11 @@ public sealed class WindowProfileService
                 true,
                 false,
                 false,
-                $"ウィンドウ位置を読み込めません。位置データは変更していません。{ex.Message}");
+                UiText.ProfileReadFailed(ex.Message));
         }
     }
 
-    public void Save(string layoutId, WindowStateData placement)
+    public void Save(string layoutId, WindowStateData placement, DesktopBounds? desktopBounds = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(layoutId);
         ArgumentNullException.ThrowIfNull(placement);
@@ -108,13 +108,15 @@ public sealed class WindowProfileService
             : new WindowProfileState();
         if (state.Version != WindowProfileState.CurrentVersion)
         {
-            throw new InvalidDataException($"未対応のウィンドウ位置データです（version: {state.Version}）。");
+            throw new InvalidDataException(UiText.UnsupportedProfile(state.Version));
         }
 
         state.Profiles ??= [];
         state.Profiles.RemoveAll(
             profile => string.Equals(profile.LayoutId, layoutId, StringComparison.Ordinal));
-        state.Profiles.Add(WindowProfile.From(layoutId, placement));
+        var updated = WindowProfile.From(layoutId, placement);
+        updated.DesktopBounds = desktopBounds;
+        state.Profiles.Add(updated);
         if (state.Profiles.Count > MaximumProfiles)
         {
             state.Profiles.RemoveRange(0, state.Profiles.Count - MaximumProfiles);
@@ -155,51 +157,36 @@ public sealed class WindowProfileService
     {
         if (!File.Exists(path))
         {
-            throw new FileNotFoundException("ウィンドウ位置ファイルがありません。", path);
+            throw new FileNotFoundException(UiText.MissingProfile, path);
         }
 
         var json = File.ReadAllText(path);
-        return JsonSerializer.Deserialize<WindowProfileState>(json, JsonOptions)
-            ?? throw new InvalidDataException("ウィンドウ位置ファイルが空です。");
+        var state = JsonSerializer.Deserialize<WindowProfileState>(json, JsonOptions)
+            ?? throw new InvalidDataException(UiText.EmptyProfile);
+        if (state.Version == WindowProfileState.CurrentVersion && state.Profiles?.Any(profile => profile is null) == true)
+            throw new InvalidDataException(UiText.CorruptProfile);
+        return state;
     }
 
     private void WriteState(WindowProfileState state)
     {
         Directory.CreateDirectory(DataDirectory);
-        var json = JsonSerializer.Serialize(state, JsonOptions);
-        var tempFilePath = StateFilePath + ".tmp";
-        using (var stream = new FileStream(tempFilePath, FileMode.Create, FileAccess.Write, FileShare.None))
-        using (var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false)))
-        {
-            writer.Write(json);
-            writer.Flush();
-            stream.Flush(flushToDisk: true);
-        }
-
+        var staged = StateFilePath + $".{Guid.NewGuid():N}.tmp";
+        var backupStage = staged + ".bak";
         try
         {
+            PortableDataService.WriteStagedFile(staged, JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions));
             if (File.Exists(StateFilePath))
             {
-                File.Copy(StateFilePath, BackupFilePath, overwrite: true);
+                File.Copy(StateFilePath, backupStage);
+                File.Move(backupStage, BackupFilePath, overwrite: true);
             }
-
-            File.Move(tempFilePath, StateFilePath, overwrite: true);
-        }
-        catch
-        {
-            if (File.Exists(BackupFilePath))
-            {
-                File.Copy(BackupFilePath, StateFilePath, overwrite: true);
-            }
-
-            throw;
+            File.Move(staged, StateFilePath, overwrite: true);
         }
         finally
         {
-            if (File.Exists(tempFilePath))
-            {
-                File.Delete(tempFilePath);
-            }
+            File.Delete(staged);
+            File.Delete(backupStage);
         }
     }
 }
@@ -209,4 +196,5 @@ public sealed record WindowProfileLoadResult(
     bool FileExisted,
     bool CanSave,
     bool NeedsSave,
-    string? Warning);
+    string? Warning,
+    DesktopBounds? DesktopBounds = null);

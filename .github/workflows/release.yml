@@ -1,6 +1,9 @@
 name: Build unsigned release candidate
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:

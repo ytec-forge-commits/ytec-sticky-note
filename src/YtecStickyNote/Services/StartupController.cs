@@ -13,7 +13,7 @@ public interface IStartupController
 
 public sealed class PortableStartupController(StartupService service) : IStartupController
 {
-    public Task<StartupRegistrationStatus> GetStatusAsync() => Task.FromResult(service.GetRegistrationStatus());
+    public Task<StartupRegistrationStatus> GetStatusAsync() => Task.Run(service.GetRegistrationStatus);
 
     public async Task<bool> IsEnabledAsync() =>
         await GetStatusAsync() == StartupRegistrationStatus.Enabled;
@@ -50,8 +50,8 @@ public sealed class PackagedStartupController : IStartupController
             {
                 throw new InvalidOperationException(
                     state == StartupTaskState.DisabledByPolicy
-                        ? "組織のWindowsポリシーにより自動起動を有効にできません。"
-                        : "Windowsのスタートアップ設定で無効にされています。設定の［アプリ］→［スタートアップ］から罫彩を有効にしてください。");
+                        ? UiText.StartupPolicyDenied
+                        : UiText.EnableInSettings);
             }
 
             return;
@@ -60,7 +60,7 @@ public sealed class PackagedStartupController : IStartupController
         task.Disable();
         if (IsEnabled(task.State))
         {
-            throw new InvalidOperationException("Windowsポリシーにより自動起動を無効にできません。");
+            throw new InvalidOperationException(UiText.StartupDisableDenied);
         }
     }
 

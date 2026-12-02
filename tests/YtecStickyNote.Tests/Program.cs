@@ -16,12 +16,27 @@ if (args.Length == 4 && string.Equals(args[0], "--startup-registration-integrati
     return RunStartupRegistrationIntegration(args[1], args[2], args[3]);
 }
 
+if (args is ["--english"])
+{
+    System.Globalization.CultureInfo.DefaultThreadCurrentUICulture = System.Globalization.CultureInfo.GetCultureInfo("en-US");
+}
+
 var tests = new (string Name, Action Run)[]
 {
+    ("同期日時と異なる保存日時・ページ数・本文を比較し、選んだ版だけ復元する", TestHistoryPreview),
+    ("独立した2台の未同期保存を履歴から双方とも復元できる", TestOfflineReplicas),
+    ("同じ正本を同時更新しても片方だけが確定する", TestConcurrentWriters),
+    ("位置設定の壊れたプロファイルをバックアップから復元する", TestNullWindowProfile),
+    ("位置バックアップが使用中でも現在の位置を巻き戻さない", TestLockedWindowBackup),
     ("10種類の背景が一意である", TestThemes),
     ("保存データを往復できる", TestPortableDataRoundTrip),
     ("旧保存データのバックアップを作る", TestBackup),
     ("壊れた保存データを上書き対象にしない", TestCorruptDataProtection),
+    ("消えた正本をバックアップの隣で空初期化しない", TestMissingPrimaryWithBackup),
+    ("他で更新された本文を古い編集内容で上書きしない", TestChangedPrimaryProtection),
+    ("旧データの表示時の正規化や更新日時だけの変更を保存競合と誤判定しない", TestUnchangedPrimaryAfterNormalization),
+    ("版間移行で元の本文と移行先の既存データを保護する", TestStorageLocationTransfer),
+    ("外部保存先が消えても空の付箋で起動しない", TestUnavailableStorageLocation),
     ("旧自動起動設定を含む保存データを読み込める", TestLegacyStartupSetting),
     ("旧形式を初回移行時の専用バックアップへ残す", TestMigrationBackup),
     ("移行バックアップ失敗後も旧版として再試行する", TestMigrationBackupRetryAfterFailure),
@@ -41,6 +56,7 @@ var tests = new (string Name, Action Run)[]
     ("画面構成が3回安定するまで復元を待つ", TestDisplayTransitionStabilization),
     ("画面切断中の自動移動を保存しない", TestDisplayTransitionBlocksPlacementSave),
     ("外部画面の復帰後に元の位置とサイズを復元する", TestDisplayReconnectRestoresPlacement),
+    ("異なる倍率・負座標・狭い作業領域の9位置", TestDisplayAnchors),
     ("仮想デスクトップ外の位置を見える範囲へ戻す", TestWindowPlacement),
     ("モニター構成変更後の位置を実画面内へ戻す", TestChangedMonitorPlacement),
     ("画面より大きいウィンドウを作業領域内へ収める", TestOversizedWindowPlacement),
@@ -113,6 +129,224 @@ static void TestThemes()
     Assert(NoteTheme.All.Select(theme => theme.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 10, "背景IDが重複しています。");
     Assert(NoteTheme.All.Select(theme => theme.Paper).Distinct().Count() == 10, "背景色が重複しています。");
     Assert(NoteTheme.Find("unknown").Id == "lemon", "不明な背景のフォールバックが不正です。");
+}
+
+static void TestLockedWindowBackup()
+{
+    WithTemporaryDirectory(directory =>
+    {
+        var service = new WindowProfileService(directory);
+        service.Save("layout", new WindowStateData { Width = 520 });
+        service.Save("layout", new WindowStateData { Width = 620 });
+        var before = File.ReadAllBytes(service.StateFilePath);
+        using var held = File.Open(service.BackupFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            service.Save("layout", new WindowStateData { Width = 720 });
+            throw new InvalidOperationException("ロック中のバックアップを更新しました。");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Windows can report either a sharing violation or access denied for a locked rename.
+        }
+        Assert(before.SequenceEqual(File.ReadAllBytes(service.StateFilePath)), "保存失敗で正本を以前の位置に巻き戻しました。");
+    });
+}
+
+static void TestNullWindowProfile()
+{
+    WithTemporaryDirectory(directory =>
+    {
+        var service = new WindowProfileService(directory);
+        service.Save("layout", new WindowStateData { Width = 615 });
+        File.Copy(service.StateFilePath, service.BackupFilePath);
+        File.WriteAllText(service.StateFilePath, """{"version":1,"profiles":[null]}""");
+        var loaded = service.LoadOrMigrate("layout", new WindowStateData());
+        Assert(loaded.CanSave && loaded.Placement?.Width == 615, "破損したプロファイルから位置設定を復旧できません。");
+    });
+}
+
+static void TestHistoryPreview()
+{
+    WithTemporaryDirectory(directory =>
+    {
+        var locations = new StorageLocationService(Path.Combine(directory, "data"), directory);
+        var file = Path.Combine(directory, "replica.json");
+        File.WriteAllText(file, """{"Version":3,"LastSavedAt":"2026-06-20T09:05:17+09:00","CurrentPageId":"b","Pages":[{"Id":"a","PlainText":"最初のページ"},{"Id":"b","PlainText":"PC Bのメモ"}]}""");
+        var preview = HistoryPreview.Read(file);
+        Assert(preview.SavedAt == DateTimeOffset.Parse("2026-06-20T00:05:17Z") && preview.PageCount == 2 &&
+            preview.Excerpt == "PC Bのメモ", "保存時刻、ページ数または選択ページの本文が一致しません。");
+        var target = Path.Combine(directory, "restored");
+        var restored = locations.CopyHistory(preview, target);
+        Assert(restored.Loaded.State.Pages[0].PlainText == "最初のページ" && restored.Loaded.State.GetCurrentPage().PlainText == "PC Bのメモ", "復元内容が違います。");
+        File.WriteAllText(file, """{"Version":2,"PlainText":"同期後"}""");
+        var other = Path.Combine(directory, "rejected");
+        AssertThrows<IOException>(() => locations.CopyHistory(preview, other), "一覧表示後に変更された履歴を復元しました。");
+        Assert(!Directory.Exists(other), "照合失敗時にコピー先を書き換えました。");
+        var legacy = HistoryPreview.Read(file);
+        Assert(legacy.SavedAt is null && legacy.PageCount == 1 && legacy.Excerpt == "同期後", "旧形式の日時または本文が不正です。");
+    });
+}
+
+static void TestOfflineReplicas()
+{
+    WithTemporaryDirectory(directory =>
+    {
+        var a = new PortableDataService(Path.Combine(directory, "pc-a"));
+        var b = new PortableDataService(Path.Combine(directory, "pc-b"));
+        a.Save(new AppState { PlainText = "共通" });
+        Directory.CreateDirectory(b.DataDirectory);
+        File.Copy(a.StateFilePath, b.StateFilePath);
+        foreach (var (service, label) in new[] { (a, "Aで編集"), (b, "Bで編集") })
+        {
+            var state = service.Load().State;
+            state.GetCurrentPage().PlainText = label;
+            service.Save(state);
+        }
+        File.Copy(b.StateFilePath, a.StateFilePath, true);
+        foreach (var file in Directory.EnumerateFiles(b.HistoryDirectory, "*.json"))
+        {
+            var target = Path.Combine(a.HistoryDirectory, Path.GetFileName(file));
+            if (!File.Exists(target)) File.Copy(file, target);
+        }
+        var locations = new StorageLocationService(a.DataDirectory, Path.Combine(directory, "pc-settings"));
+        var notes = Directory.EnumerateFiles(a.HistoryDirectory, "*.json")
+            .Select((path, index) => locations.CopyHistory(path, Path.Combine(directory, $"restore-{index}"))
+                .Loaded.State.GetCurrentPage().PlainText).ToList();
+        Assert(notes.Contains("Aで編集") && notes.Contains("Bで編集"), "同期後に片方の編集を取り出せません。");
+    });
+}
+
+static void TestConcurrentWriters()
+{
+    WithTemporaryDirectory(directory =>
+    {
+        new PortableDataService(directory).Save(new AppState { PlainText = "元" });
+        using var barrier = new Barrier(2);
+        var tasks = new[] { "PC-A", "PC-B" }.Select(label => Task.Run(() =>
+        {
+            var service = new PortableDataService(directory);
+            var state = service.Load().State;
+            state.GetCurrentPage().PlainText = label;
+            barrier.SignalAndWait();
+            try { service.Save(state); return true; }
+            catch (IOException) { return false; }
+        })).ToArray();
+        Task.WaitAll(tasks);
+        Assert(tasks.Count(t => t.Result) == 1, "古い版から2回の書き込みが確定しました。");
+        Assert(new PortableDataService(directory).Load().State.GetCurrentPage().PlainText is "PC-A" or "PC-B",
+            "確定した本文を読み戻せません。");
+    });
+}
+
+static void TestMissingPrimaryWithBackup()
+{
+    WithTemporaryDirectory(directory =>
+    {
+        var service = new PortableDataService(directory);
+        Directory.CreateDirectory(service.DataDirectory);
+        File.WriteAllText(service.BackupFilePath, """{"Version":2,"PlainText":"既存の本文"}""");
+        Assert(!service.Load().CanSave, "バックアップがあるのに新規データとして扱われました。");
+        Assert(!File.Exists(service.StateFilePath), "読み込み時に空の正本が作られました。");
+    });
+}
+
+static void TestUnchangedPrimaryAfterNormalization()
+{
+    WithTemporaryDirectory(directory =>
+    {
+        var service = new PortableDataService(directory);
+        Directory.CreateDirectory(service.DataDirectory);
+        var legacy = """{ "themeId": "lemon", "plainText": "元のメモ", "version": 2 }""";
+        File.WriteAllText(service.StateFilePath, legacy);
+        var loaded = service.Load();
+        Assert(loaded.CanSave, "旧データを読み込めません。");
+        var page = loaded.State.GetCurrentPage();
+        Assert(page.PlainText == "元のメモ", "旧形式のページ変換に失敗しました。");
+        page.PlainText += " に追記";
+        page.ThemeId = "mint";
+        loaded.State.AlwaysOnTop = true;
+        File.SetLastWriteTimeUtc(service.StateFilePath, DateTime.UtcNow.AddMinutes(-10));
+        service.Save(loaded.State);
+        var result = service.Load().State;
+        Assert(result.GetCurrentPage().PlainText == "元のメモ に追記" && result.GetCurrentPage().ThemeId == "mint" && result.AlwaysOnTop,
+            "正本の内容が同じなのに編集結果が保存されません。");
+        Assert(File.ReadAllText(service.BackupFilePath) == legacy, "元の保存ファイルが保持されません。");
+    });
+}
+
+static void TestChangedPrimaryProtection()
+{
+    WithTemporaryDirectory(directory =>
+    {
+        var service = new PortableDataService(directory);
+        service.Save(new AppState { PlainText = "編集開始時の本文" });
+        var loaded = service.Load();
+        var changed = """{"Version":2,"PlainText":"別の端末で保存した本文"}""";
+        File.WriteAllText(service.StateFilePath, changed);
+        AssertThrows<IOException>(() => service.Save(loaded.State), "外部での更新を検出せずに保存しました。");
+        Assert(File.ReadAllText(service.StateFilePath) == changed, "外部で保存した本文が上書きされました。");
+    });
+}
+
+static StorageSelection CopyAndSelect(StorageLocationService locations, PortableDataService source, string directory)
+{
+    var selection = locations.Copy(source, directory);
+    locations.SetLocation(selection);
+    return selection;
+}
+
+static void TestStorageLocationTransfer()
+{
+    WithTemporaryDirectory(directory =>
+    {
+        var portable = new StorageLocationService(Path.Combine(directory, "portable", "data"),
+            Path.Combine(directory, "pc", "portable"));
+        var store = new StorageLocationService(Path.Combine(directory, "store", "data"),
+            Path.Combine(directory, "store"));
+        var original = portable.Resolve();
+        original.Save(new AppState { PlainText = "ひとつ前" });
+        original.Save(new AppState { PlainText = "移行するメモ", ThemeId = "mint" });
+        var sourceBytes = File.ReadAllBytes(original.StateFilePath);
+        var transfer = Directory.CreateDirectory(Path.Combine(directory, "transfer")).FullName;
+        var copied = CopyAndSelect(portable, original, transfer);
+        Assert(File.ReadAllBytes(copied.Service.StateFilePath).SequenceEqual(sourceBytes), "移行先の本文が一致しません。");
+
+        Assert(File.ReadAllBytes(copied.Service.BackupFilePath).SequenceEqual(File.ReadAllBytes(original.BackupFilePath)),
+            "直前バックアップが引き継がれません。");
+        foreach (var path in Directory.EnumerateFiles(original.HistoryDirectory, "*.json"))
+            Assert(File.ReadAllBytes(Path.Combine(copied.Service.HistoryDirectory, Path.GetFileName(path))).SequenceEqual(File.ReadAllBytes(path)),
+                "複数PCの編集履歴を正しくコピーできません。");
+        var adopted = store.ReadExisting(transfer);
+        store.SetLocation(adopted);
+        Assert(adopted.Loaded.State.GetCurrentPage().PlainText == "移行するメモ", "Store版でポータブル版の本文を読み込めません。");
+        var storeDefault = CopyAndSelect(store, adopted.Service, store.DefaultDirectory);
+        Assert(File.ReadAllBytes(storeDefault.Service.StateFilePath).SequenceEqual(sourceBytes), "移行先の標準フォルダーに本文がありません。");
+        AssertThrows<IOException>(() => CopyAndSelect(store, adopted.Service, original.DataDirectory),
+            "移行元の既存データにコピーできてしまいました。");
+        var reverse = CopyAndSelect(portable, storeDefault.Service, Path.Combine(directory, "portable-return"));
+        Assert(reverse.Loaded.State.GetCurrentPage().ThemeId == "mint", "逆方向の移行で背景が失われました。");
+        Assert(store.Resolve().DataDirectory == store.DefaultDirectory, "失敗後に保存先が変わりました。");
+        Assert(File.ReadAllBytes(original.StateFilePath).SequenceEqual(sourceBytes), "移行元の原本が変更されました。");
+    });
+}
+
+static void TestUnavailableStorageLocation()
+{
+    WithTemporaryDirectory(directory =>
+    {
+        var locations = new StorageLocationService(Path.Combine(directory, "default", "data"),
+            Path.Combine(directory, "settings"));
+        var original = locations.Resolve();
+        original.Save(new AppState { PlainText = "標準データ" });
+        var transfer = Path.Combine(directory, "transfer");
+        CopyAndSelect(locations, original, transfer);
+        Directory.Move(transfer, Path.Combine(directory, "offline"));
+        var current = locations.Resolve();
+        Assert(current.DataDirectory == transfer, "利用できない外部保存先から標準へ切り替わりました。");
+        Assert(!current.Load().CanSave, "利用できない外部保存先を空で初期化できます。");
+        Assert(!Directory.Exists(transfer), "外部保存先が再作成されました。");
+    });
 }
 
 static void TestPortableDataRoundTrip()
@@ -377,6 +611,22 @@ static void TestDisplayReconnectRestoresPlacement()
         Assert(restored?.Left == home.Left && restored.Top == home.Top, "外部画面上の元の位置が失われました。");
         Assert(restored?.Width == home.Width && restored.Height == home.Height, "外部画面上の元のサイズが失われました。");
     });
+}
+
+static void TestDisplayAnchors()
+{
+    var display = new MonitorGeometry("left", -2560, -1440, 2560, 1440, -2500, -1400, 2500, 1400, 1500);
+    var size = new Size(520, 620);
+    var min = new Size(360, 400);
+    int[] xs = [-2500, -1640, -780], ys = [-1400, -1165, -930];
+    for (var i = 0; i < 9; i++)
+        Assert(WindowPlacementService.GetAnchorBounds(display, size, min, i) ==
+            new Rect(xs[i % 3], ys[i / 3], 780, 930), "150%の作業領域に整列できません。");
+    var small = display with { WorkWidth = 600, WorkHeight = 663 };
+    Assert(WindowPlacementService.GetAnchorBounds(small, size, min, 8) == new Rect(-2500, -1400, 600, 663),
+        "収まる大きさに縮小できません。");
+    Assert(WindowPlacementService.GetAnchorBounds(small with { WorkWidth = 539 }, size, min, 0) == null,
+        "最小幅未満の画面へ配置できてしまいます。");
 }
 
 static void TestWindowPlacement()
@@ -745,7 +995,7 @@ static void TestDuplicatePagesPropertyProtection()
         var loaded = service.Load();
 
         Assert(!loaded.CanSave, "重複Pagesプロパティが保存対象として受理されました。");
-        Assert(loaded.Warning?.Contains("重複", StringComparison.Ordinal) == true,
+        Assert(loaded.Warning?.Contains(UiText.DuplicatePages, StringComparison.Ordinal) == true,
             "重複Pagesプロパティをデシリアライズ前に拒否したことが分かる警告ではありません。");
         Assert(File.ReadAllText(service.StateFilePath) == json, "重複Pagesプロパティを含む元データが変更されました。");
     });
@@ -781,7 +1031,7 @@ static void TestDuplicateVersionPropertyProtection()
         var loaded = service.Load();
 
         Assert(!loaded.CanSave, "大文字小文字違いの重複Versionが保存対象として受理されました。");
-        Assert(loaded.Warning?.Contains("重複", StringComparison.Ordinal) == true,
+        Assert(loaded.Warning?.Contains(UiText.DuplicateVersion, StringComparison.Ordinal) == true,
             "重複Versionをデシリアライズ前に拒否したことが分かる警告ではありません。");
         Assert(File.ReadAllText(service.StateFilePath) == json, "重複Versionを含む元データが変更されました。");
     });
@@ -801,7 +1051,7 @@ static void TestOversizedStateFileProtection()
         var loaded = service.Load();
 
         Assert(!loaded.CanSave, "上限を超える保存ファイルが保存対象として受理されました。");
-        Assert(loaded.Warning?.Contains("大きすぎ", StringComparison.Ordinal) == true,
+        Assert(loaded.Warning?.Contains(UiText.LoadSizeLimit, StringComparison.Ordinal) == true,
             "過大な保存ファイルを全量読込前に拒否したことが分かる警告ではありません。");
     });
 }
