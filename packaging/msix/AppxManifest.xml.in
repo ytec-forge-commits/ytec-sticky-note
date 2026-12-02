@@ -15,7 +15,7 @@
     <DisplayName>罫彩</DisplayName>
     <PublisherDisplayName>Y-TEC</PublisherDisplayName>
     <Logo>assets\StoreLogo.png</Logo>
-    <Description>罫線ノートのような書き心地で、デスクトップへ置いて使えるWindows用付箋です。</Description>
+    <Description>ms-resource:AppDescription</Description>
   </Properties>
 
   <Resources>
@@ -37,8 +37,8 @@
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         AppListEntry="default"
-        DisplayName="罫彩"
-        Description="罫線ノートのような書き心地で、デスクトップへ置いて使えるWindows用付箋です。"
+        DisplayName="ms-resource:AppDisplayName"
+        Description="ms-resource:AppDescription"
         BackgroundColor="#FFF2F6"
         Square150x150Logo="assets\Square150x150Logo.png"
         Square44x44Logo="assets\Square44x44Logo.png">
@@ -52,7 +52,7 @@
           <desktop:StartupTask
             TaskId="KeisaiStartup"
             Enabled="false"
-            DisplayName="罫彩" />
+            DisplayName="ms-resource:AppDisplayName" />
         </desktop:Extension>
       </Extensions>
     </Application>

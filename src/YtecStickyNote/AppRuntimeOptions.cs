@@ -15,6 +15,8 @@ public static class AppRuntimeOptions
         AppContext.GetData(TestModeDataKey) is true ||
         Arguments.Any(argument => string.Equals(argument, "--test-mode", StringComparison.OrdinalIgnoreCase));
 
+    public static string? TestDisplay => IsTestMode ? GetArgumentValue("--test-display") : null;
+
     public static string? StartupDataRoot => GetArgumentValue("--startup-data-root");
 
     public static string? PortableDataRootOverride =>

@@ -38,17 +38,17 @@ internal static class StartupRuntimeManifest
         var fullDirectory = Path.GetFullPath(directory);
         if (!Directory.Exists(fullDirectory))
         {
-            throw new DirectoryNotFoundException($"自動起動用の実行フォルダーが見つかりません: {fullDirectory}");
+            throw new DirectoryNotFoundException(UiText.StartupFolderMissing(fullDirectory));
         }
 
         var manifestPath = Path.Combine(fullDirectory, ManifestFileName);
         var signaturePath = Path.Combine(fullDirectory, SignatureFileName);
-        var manifestBytes = ReadBoundedFile(manifestPath, MaximumManifestBytes, "自動起動マニフェスト");
-        var signatureBytes = ReadBoundedFile(signaturePath, MaximumSignatureBytes, "自動起動マニフェスト署名");
+        var manifestBytes = ReadBoundedFile(manifestPath, MaximumManifestBytes, UiText.StartupManifest);
+        var signatureBytes = ReadBoundedFile(signaturePath, MaximumSignatureBytes, UiText.StartupSignature);
         VerifySignature(manifestBytes, signatureBytes, expectedSignerCertificate);
 
         var manifest = JsonSerializer.Deserialize<RuntimeManifest>(manifestBytes, JsonOptions)
-            ?? throw new InvalidDataException("自動起動マニフェストを読み取れません。");
+            ?? throw new InvalidDataException(UiText.ManifestReadFailed);
         var runningVersion = typeof(StartupRuntimeManifest).Assembly.GetName().Version;
         if (manifest.Format != CurrentFormat ||
             !string.Equals(manifest.Product, "Keisai", StringComparison.Ordinal) ||
@@ -60,7 +60,7 @@ internal static class StartupRuntimeManifest
             manifest.Files is null ||
             manifest.Files.Count == 0 || manifest.Files.Count > MaximumRuntimeFiles)
         {
-            throw new InvalidDataException("自動起動マニフェストの形式またはファイル数が不正です。");
+            throw new InvalidDataException(UiText.InvalidManifest);
         }
 
         var expectedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -76,7 +76,7 @@ internal static class StartupRuntimeManifest
         if (actualRuntimeFiles.Count != expectedNames.Count ||
             actualRuntimeFiles.Keys.Any(name => name is null || !expectedNames.Contains(name)))
         {
-            throw new InvalidDataException("自動起動マニフェストにない実行ファイルがあるか、必要なファイルが不足しています。");
+            throw new InvalidDataException(UiText.ManifestFileMismatch);
         }
 
         foreach (var entry in manifest.Files)
@@ -84,14 +84,14 @@ internal static class StartupRuntimeManifest
             var path = actualRuntimeFiles[entry.Name!];
             if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
             {
-                throw new InvalidDataException($"再解析ポイントの実行ファイルは自動起動へ登録できません: {entry.Name}");
+                throw new InvalidDataException(UiText.ReparsePoint(entry.Name));
             }
 
             var actualHash = ComputeFileHash(path);
             var expectedHash = Convert.FromHexString(entry.Sha256!);
             if (!CryptographicOperations.FixedTimeEquals(actualHash, expectedHash))
             {
-                throw new InvalidDataException($"自動起動用ファイルのSHA-256が一致しません: {entry.Name}");
+                throw new InvalidDataException(UiText.HashMismatch(entry.Name));
             }
         }
 
@@ -99,7 +99,7 @@ internal static class StartupRuntimeManifest
         {
             if (Directory.EnumerateDirectories(fullDirectory, "*", SearchOption.TopDirectoryOnly).Any())
             {
-                throw new InvalidDataException("自動起動キャッシュに未承認のサブフォルダーがあります。");
+                throw new InvalidDataException(UiText.UnexpectedCacheFolder);
             }
 
             var allowedNames = new HashSet<string>(expectedNames, StringComparer.OrdinalIgnoreCase)
@@ -111,7 +111,7 @@ internal static class StartupRuntimeManifest
             if (allFiles.Length != allowedNames.Count ||
                 allFiles.Any(path => !allowedNames.Contains(Path.GetFileName(path))))
             {
-                throw new InvalidDataException("自動起動キャッシュに未承認のファイルがあります。");
+                throw new InvalidDataException(UiText.UnexpectedCacheFile);
             }
         }
 
@@ -133,13 +133,13 @@ internal static class StartupRuntimeManifest
             !RuntimeExtensions.Contains(Path.GetExtension(name)) ||
             !names.Add(name))
         {
-            throw new InvalidDataException("自動起動マニフェストに不正または重複したファイル名があります。");
+            throw new InvalidDataException(UiText.InvalidManifestName);
         }
 
         if (entry.Sha256 is null || entry.Sha256.Length != 64 ||
             !entry.Sha256.All(character => char.IsAsciiHexDigit(character)))
         {
-            throw new InvalidDataException($"自動起動マニフェストのSHA-256が不正です: {name}");
+            throw new InvalidDataException(UiText.InvalidManifestHash(name));
         }
     }
 
@@ -153,15 +153,15 @@ internal static class StartupRuntimeManifest
         signedCms.CheckSignature(verifySignatureOnly: true);
         if (signedCms.SignerInfos.Count != 1)
         {
-            throw new CryptographicException("自動起動マニフェストの署名者数が不正です。");
+            throw new CryptographicException(UiText.SignerCount);
         }
 
         using var signerCertificate = signedCms.SignerInfos[0].Certificate
-            ?? throw new CryptographicException("自動起動マニフェストに署名証明書が含まれていません。");
+            ?? throw new CryptographicException(UiText.MissingCertificate);
         if (!HasCodeSigningUsage(signerCertificate) ||
             !CryptographicOperations.FixedTimeEquals(signerCertificate.RawData, expectedSignerCertificate))
         {
-            throw new CryptographicException("自動起動マニフェストの署名者が、実行中の罫彩と一致しません。");
+            throw new CryptographicException(UiText.ManifestSignerMismatch);
         }
     }
 
@@ -176,7 +176,7 @@ internal static class StartupRuntimeManifest
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (stream.Length > maximumBytes)
         {
-            throw new InvalidDataException($"{description}が大きすぎます。");
+            throw new InvalidDataException(UiText.FileTooLarge(description));
         }
 
         var bytes = new byte[(int)stream.Length];
@@ -194,7 +194,7 @@ internal static class StartupRuntimeManifest
 
         if (stream.ReadByte() != -1)
         {
-            throw new InvalidDataException($"{description}が読込中に上限を超えました。");
+            throw new InvalidDataException(UiText.FileGrew(description));
         }
         return bytes;
     }

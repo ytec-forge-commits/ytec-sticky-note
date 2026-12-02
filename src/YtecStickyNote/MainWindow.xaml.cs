@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security;
-using System.Text;
+using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -32,17 +32,32 @@ public partial class MainWindow : Window
         Mixed
     }
 
-    private sealed record SearchMatch(TextPointer Start, TextPointer End);
 
     private readonly AppRuntimeProfile _runtimeProfile;
-    private readonly PortableDataService _dataService;
+    private PortableDataService _dataService;
+    private readonly StorageLocationService _locations;
+    private string? _locationError;
+    private bool _sessionEnding;
+    private string _saveStatus = UiText.Preparing;
+    private long _revision;
+    private long _savedRevision;
+    private long _placementRevision;
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
+    private bool _storageBusy;
+    private readonly DispatcherTimer _externalCheck = new() { Interval = TimeSpan.FromSeconds(5) };
+    private (long Size, long Modified)? _lastChecked;
+    private bool _checkingExternal;
+    private int _lockedSaveRetrySeconds;
+    private long _nextLockedSaveRetry;
     private readonly WindowProfileService _windowProfileService;
     private readonly IStartupController _startupController;
     private readonly DispatcherTimer _saveTimer;
     private readonly DispatcherTimer _statusTimer;
     private readonly DispatcherTimer _displayStabilizationTimer;
     private readonly WindowLayoutSession _windowLayoutSession = new();
-    private readonly List<SearchMatch> _searchMatches = new();
+    // WPF owns each editor's native undo stack. Retain only pages with actual edits.
+    private readonly Dictionary<string, RichTextBox> _editedPages = new();
+    private string? _editorPageId;
     private AppState _state = new();
     private bool _isLoading = true;
     private bool _isClosing;
@@ -57,7 +72,6 @@ public partial class MainWindow : Window
     private bool _displaySettingsSubscribed;
     private bool _windowPlacementSavingBlocked;
     private bool _isUserMovingOrResizing;
-    private int _searchMatchIndex = -1;
     private HwndSource? _windowSource;
     private WindowState _windowStateBeforeTray = WindowState.Normal;
 
@@ -66,48 +80,72 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         _runtimeProfile = AppRuntimeProfile.Detect();
-        _dataService = new PortableDataService(_runtimeProfile.StorageBaseDirectory);
+        _locations = StorageLocationService.ForProfile(_runtimeProfile);
+        try
+        {
+            _dataService = _locations.Resolve();
+        }
+        catch (Exception ex) when (IsStorageError(ex))
+        {
+            _locationError = ex.Message;
+            _dataService = new PortableDataService(_runtimeProfile.StorageBaseDirectory);
+        }
         _windowProfileService = new WindowProfileService(_runtimeProfile.StorageBaseDirectory);
         _startupController = _runtimeProfile.StartupBackend == StartupBackend.PackagedStartupTask
             ? new PackagedStartupController()
             : new PortableStartupController(new StartupService(sourceApplicationDirectory: _runtimeProfile.StorageBaseDirectory));
 
         InitializeComponent();
+        _preferences = new PreferencesPanel(this, _locations.SettingsDirectory);
+        _preferences.AutoStartCheck.IsEnabled = !AppRuntimeOptions.IsTestMode;
+        _preferences.AutoGrowCheck.IsChecked = File.Exists(AutoGrowPreferencePath);
 
         _saveTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(650) };
-        _saveTimer.Tick += (_, _) =>
+        _saveTimer.Tick += async (_, _) =>
         {
             _saveTimer.Stop();
-            TrySave(showErrorDialog: false);
+            await TrySaveAsync(showErrorDialog: false);
         };
 
         _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.2) };
         _statusTimer.Tick += (_, _) =>
         {
             _statusTimer.Stop();
-            SaveStatusText.Text = "保存済み";
+            SaveStatusText.Text = _saveStatus;
         };
 
         _displayStabilizationTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         _displayStabilizationTimer.Tick += DisplayStabilizationTimer_Tick;
 
-        Editor.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(Editor_ScrollChanged));
     }
 
     private async void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        var loaded = _dataService.Load();
+        var loaded = _locationError is null
+            ? await Task.Run(_dataService.Load)
+            : new LoadResult(new AppState(), true, false, _locationError);
+        if (_isClosing || _sessionEnding) return;
+        UpdateStorageMenu();
         _state = loaded.State;
         _savingBlocked = !loaded.CanSave;
+        SetSaveStatus(loaded.CanSave && loaded.FileExisted ? UiText.Saved : UiText.Unsaved);
 
         var initialLayoutId = MonitorLayoutService.GetCurrentLayoutId();
-        var windowProfile = LoadAndApplyWindowProfile(initialLayoutId);
+        var windowProfile = await ReadWindowProfileAsync(initialLayoutId);
+        if (_sessionEnding || _isClosing) return;
+        if (_initialTestBounds is { } preview)
+        {
+            windowProfile = windowProfile with { DesktopBounds = preview };
+            _initialTestBounds = null;
+        }
+        ApplyWindowProfile(windowProfile);
         _windowLayoutSession.Initialize(initialLayoutId, windowProfile.NeedsSave);
 
         LoadInstalledFonts();
         _state.NormalizePages();
         ApplyTheme(CurrentPage.ThemeId);
-        LoadEditorContent(CurrentPage);
+        InitializePageEditor(CurrentPage);
+        _editorPageId = CurrentPage.Id;
 
         Topmost = _state.AlwaysOnTop;
         TopmostButton.IsChecked = Topmost;
@@ -118,6 +156,12 @@ public partial class MainWindow : Window
         UpdatePageNavigationControls();
         _isLoading = false;
         UpdateMutationAvailability();
+        GrowToFitText();
+
+        if (!loaded.FileExisted || windowProfile.NeedsSave)
+        {
+            ScheduleSave(notesChanged: !loaded.FileExisted);
+        }
 
         var testMode = AppRuntimeOptions.IsTestMode;
         if (!testMode)
@@ -127,12 +171,12 @@ public partial class MainWindow : Window
                 var startupStatus = await _startupController.GetStatusAsync();
                 if (startupStatus == StartupRegistrationStatus.NeedsSecurityUpgrade)
                 {
-                    var response = MessageBox.Show(
-                        "以前の自動起動登録を、ウイルス対策ソフトと共存しやすい1.6.0方式へ更新する必要があります。\n\n" +
-                        "［はい］: 署名済みの罫彩本体をWindowsのローカル領域へコピーし、Google Drive上の保存データが準備できてから開く方式へ更新します。\n" +
-                        "［いいえ］: 古い自動起動登録を解除します。\n\n" +
-                        "安全のため、古い方式のまま残すことはできません。",
-                        "罫彩 - 自動起動の安全性更新",
+                    var response = NoteDialog.Show(
+                        UiText.StartupUpgradeIntro +
+                        UiText.StartupUpgradeYes +
+                        UiText.StartupUpgradeNo +
+                        UiText.StartupUpgradeRequired,
+                        UiText.StartupUpgradeTitle,
                         MessageBoxButton.YesNo,
                         MessageBoxImage.Warning,
                         MessageBoxResult.Yes);
@@ -140,8 +184,8 @@ public partial class MainWindow : Window
                     startupStatus = await _startupController.GetStatusAsync();
                     ShowStatus(
                         startupStatus == StartupRegistrationStatus.Enabled
-                            ? "自動起動を安全な方式へ更新しました"
-                            : "古い自動起動登録を解除しました",
+                            ? UiText.StartupUpgraded
+                            : UiText.StartupRemoved,
                         sticky: true);
                 }
 
@@ -151,49 +195,89 @@ public partial class MainWindow : Window
                 SecurityException or COMException or System.Text.Json.JsonException)
             {
                 SetAutoStartCheckState(false);
-                ShowStatus("自動起動状態を確認できません", sticky: true);
+                ShowStatus(UiText.StartupUnknown, sticky: true);
             }
         }
+        if (_isClosing || _sessionEnding) return;
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += SystemEvents_DisplaySettingsChanged;
         _displaySettingsSubscribed = true;
         _windowSource = PresentationSource.FromVisual(this) as HwndSource;
         _windowSource?.AddHook(WindowMessageHook);
         if (!string.IsNullOrWhiteSpace(loaded.Warning))
         {
-            ShowStatus("読込エラー", sticky: true);
+            SetSaveStatus(UiText.LoadError);
             Editor.IsReadOnly = true;
-            MessageBox.Show(loaded.Warning, "罫彩", MessageBoxButton.OK, MessageBoxImage.Warning);
+            NoteDialog.Show(loaded.Warning, UiText.AppName, MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         else if (_documentRestoreFailed)
         {
-            ShowStatus("本文を復元できません", sticky: true);
+            SetSaveStatus(UiText.BodyRestoreFailed);
             Editor.IsReadOnly = true;
-            MessageBox.Show(
-                "本文データを復元できなかったため、安全のため編集と保存を停止しました。元の保存ファイルは変更していません。",
-                "罫彩",
+            NoteDialog.Show(
+                UiText.BodyRestoreWarning,
+                UiText.AppName,
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
         }
         else if (!string.IsNullOrWhiteSpace(windowProfile.Warning))
         {
-            ShowStatus("位置設定エラー", sticky: true);
-            MessageBox.Show(windowProfile.Warning, "罫彩", MessageBoxButton.OK, MessageBoxImage.Warning);
+            SetSaveStatus(UiText.PositionError);
+            NoteDialog.Show(windowProfile.Warning, UiText.AppName, MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         else
         {
-            ShowStatus(testMode ? "検証モード" : "保存済み", sticky: testMode);
+            if (testMode) ShowStatus(UiText.TestMode, sticky: true);
         }
 
-        if (!loaded.FileExisted || windowProfile.NeedsSave)
+        if (_preferences.RecoveryMenu.IsEnabled)
         {
-            ScheduleSave();
+            ShowStatus(UiText.RecoveryAvailable, sticky: true);
         }
-
+        _externalCheck.Tick += CheckExternalChange;
+        _externalCheck.Start();
         Editor.Focus();
+    }
+
+    private async void CheckExternalChange(object? sender, EventArgs e)
+    {
+        if (_isClosing || _sessionEnding || _allowApplicationExit || _storageBusy || _savingBlocked ||
+            _checkingExternal || _saveGate.CurrentCount == 0) return;
+        if (_savedRevision != _revision)
+        {
+            if (_lockedSaveRetrySeconds > 0 && !_saveTimer.IsEnabled && Environment.TickCount64 >= _nextLockedSaveRetry)
+                await TrySaveAsync(showErrorDialog: false);
+            return;
+        }
+        _checkingExternal = true;
+        var service = _dataService;
+        var stamp = _lastChecked;
+        var revision = _revision;
+        try
+        {
+            var changed = await Task.Run(() => service.HasExternalChange(ref stamp));
+            if (_isClosing || _sessionEnding || _storageBusy || service != _dataService || revision != _revision || _savedRevision != _revision) return;
+            _lastChecked = stamp;
+            if (changed) SetSaveStatus(UiText.ExternalChange);
+            else if (_saveStatus == UiText.StorageUnavailable) SetSaveStatus(UiText.Saved);
+        }
+        catch (Exception ex) when (IsStorageError(ex))
+        {
+            if (!_isClosing && !_sessionEnding && !_storageBusy && service == _dataService &&
+                revision == _revision && _savedRevision == _revision)
+            {
+                _lastChecked = null;
+                SetSaveStatus(UiText.StorageUnavailable);
+            }
+        }
+        finally
+        {
+            _checkingExternal = false;
+        }
     }
 
     private void Window_Closed(object? sender, EventArgs e)
     {
+        _externalCheck.Stop();
         _displayStabilizationTimer.Stop();
         _windowSource?.RemoveHook(WindowMessageHook);
         _windowSource = null;
@@ -230,8 +314,14 @@ public partial class MainWindow : Window
                 }
                 break;
             case WmDisplayChange:
-            case WmDpiChanged when !_isUserMovingOrResizing:
                 Dispatcher.BeginInvoke(BeginDisplayTransition);
+                break;
+            case WmDpiChanged when !_isUserMovingOrResizing && !_isRestoringWindowPlacement:
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (MonitorLayoutService.GetCurrentLayoutId() != _windowLayoutSession.LayoutId)
+                        BeginDisplayTransition();
+                });
                 break;
         }
 
@@ -245,6 +335,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        _placementRevision++;
         _windowLayoutSession.BeginDisplayTransition();
         _displayStabilizationTimer.Stop();
         _displayStabilizationTimer.Start();
@@ -269,21 +360,33 @@ public partial class MainWindow : Window
             return;
         }
 
-        _saveTimer.Stop();
-        if (!TrySave(showErrorDialog: true))
+        if (_sessionEnding)
         {
-            e.Cancel = true;
+            _isClosing = true;
+            if (_revision != _savedRevision && !_isLoading)
+            {
+                try
+                {
+                    CaptureState();
+                    _locations.SaveRecovery(_state.Snapshot());
+                }
+                catch (Exception ex) when (IsStorageError(ex))
+                {
+                    Trace.TraceWarning(UiText.ShutdownSaveFailed);
+                }
+            }
             return;
         }
 
-        if (!_allowApplicationExit && _trayAvailable)
+        e.Cancel = true;
+        if (_trayAvailable)
         {
-            e.Cancel = true;
             HideToTray();
-            return;
         }
-
-        _isClosing = true;
+        else
+        {
+            Dispatcher.BeginInvoke(new Action(async () => await TryExitApplicationAsync()));
+        }
     }
 
     private void Window_StateChanged(object? sender, EventArgs e)
@@ -337,6 +440,29 @@ public partial class MainWindow : Window
             EditingCommands.EnterLineBreak.Execute(null, Editor);
             e.Handled = true;
         }
+    }
+
+    private static readonly KeyGesture TimestampGesture = new(Key.D, ModifierKeys.Control | ModifierKeys.Shift);
+    public static RoutedUICommand InsertTimestampCommand { get; } = new(
+        UiText.InsertTimestamp, nameof(InsertTimestampCommand), typeof(MainWindow),
+        new InputGestureCollection { TimestampGesture });
+
+    private void InsertTimestamp_CanExecute(object sender, CanExecuteRoutedEventArgs e)
+    {
+        e.CanExecute = CanMutatePersistedState && Editor.IsEnabled && !Editor.IsReadOnly &&
+            (e.OriginalSource == Editor || e.OriginalSource is Visual element && Editor.IsAncestorOf(element));
+        e.Handled = true;
+    }
+
+    private void InsertTimestamp_Executed(object sender, ExecutedRoutedEventArgs e)
+    {
+        if (!CanMutatePersistedState || Editor.IsReadOnly) return;
+        using (Editor.DeclareChangeBlock())
+        {
+            Editor.Selection.Text = DateTime.Now.ToString("yyyy/MM/dd HH:mm", CultureInfo.InvariantCulture);
+            Editor.CaretPosition = Editor.Selection.End;
+        }
+        e.Handled = true;
     }
 
     private void Editor_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -397,6 +523,7 @@ public partial class MainWindow : Window
         {
             _windowStateBeforeTray = WindowState;
         }
+        _settingsWindow?.Close();
         Hide();
     }
 
@@ -419,22 +546,33 @@ public partial class MainWindow : Window
         Editor.Focus();
     }
 
-    public bool TryExitApplication()
+    internal void PrepareForSessionEnding()
     {
-        if (_isClosing)
-        {
-            return true;
-        }
+        _sessionEnding = true;
+        _saveTimer.Stop();
+        _displayStabilizationTimer.Stop();
+        _statusTimer.Stop();
+    }
 
+    public async Task<bool> TryExitApplicationAsync()
+    {
+        if (_isClosing) return true;
+        if (_storageBusy || _allowApplicationExit) return false;
         _allowApplicationExit = true;
-        Close();
-        if (_isClosing)
+        IsEnabled = false;
+        _saveTimer.Stop();
+        try
         {
+            if (!await TrySaveAsync(showErrorDialog: true)) return false;
+            _isClosing = true;
+            Close();
             return true;
         }
-
-        _allowApplicationExit = false;
-        return false;
+        finally
+        {
+            _allowApplicationExit = false;
+            if (!_isClosing) IsEnabled = true;
+        }
     }
 
     private void TopmostButton_Changed(object sender, RoutedEventArgs e)
@@ -587,8 +725,7 @@ public partial class MainWindow : Window
             }
 
             list.MarkerStyle = TextMarkerStyle.Disc;
-            list.Margin = new Thickness(14, 0, 0, 0);
-            list.MarkerOffset = 12;
+            ApplyListIndent(list);
         }
     }
 
@@ -764,132 +901,8 @@ public partial class MainWindow : Window
     private void CloseSearchPanel()
     {
         SearchPanel.Visibility = Visibility.Collapsed;
+        _searchGeneration++;
         Editor.Focus();
-    }
-
-    private void RefreshSearchResults(bool selectFirst)
-    {
-        _searchMatches.Clear();
-        _searchMatches.AddRange(FindSearchMatches(SearchBox.Text));
-
-        if (_searchMatches.Count == 0)
-        {
-            _searchMatchIndex = -1;
-            SearchResultText.Text = "0 / 0";
-            return;
-        }
-
-        if (selectFirst || _searchMatchIndex < 0 || _searchMatchIndex >= _searchMatches.Count)
-        {
-            _searchMatchIndex = 0;
-        }
-
-        SelectSearchResult(_searchMatchIndex);
-    }
-
-    private void MoveSearchResult(int direction)
-    {
-        if (_searchMatches.Count == 0)
-        {
-            RefreshSearchResults(selectFirst: true);
-        }
-
-        if (_searchMatches.Count == 0)
-        {
-            return;
-        }
-
-        _searchMatchIndex = _searchMatchIndex < 0
-            ? direction < 0 ? _searchMatches.Count - 1 : 0
-            : (_searchMatchIndex + direction + _searchMatches.Count) % _searchMatches.Count;
-        SelectSearchResult(_searchMatchIndex);
-    }
-
-    private void SelectSearchResult(int index)
-    {
-        var match = _searchMatches[index];
-        Editor.Selection.Select(match.Start, match.End);
-        match.Start.Paragraph?.BringIntoView();
-        SearchResultText.Text = $"{index + 1} / {_searchMatches.Count}";
-    }
-
-    private List<SearchMatch> FindSearchMatches(string query)
-    {
-        var matches = new List<SearchMatch>();
-        if (string.IsNullOrEmpty(query))
-        {
-            return matches;
-        }
-
-        var text = new StringBuilder();
-        var starts = new List<TextPointer?>();
-        var ends = new List<TextPointer?>();
-        foreach (var paragraph in EnumerateParagraphs(Editor.Document.Blocks))
-        {
-            AppendSearchableInlines(paragraph.Inlines, text, starts, ends);
-            AppendSearchSeparator(text, starts, ends);
-        }
-
-        var source = text.ToString();
-        var offset = 0;
-        while (offset <= source.Length - query.Length)
-        {
-            var matchIndex = source.IndexOf(query, offset, StringComparison.CurrentCultureIgnoreCase);
-            if (matchIndex < 0)
-            {
-                break;
-            }
-
-            var start = starts[matchIndex];
-            var end = ends[matchIndex + query.Length - 1];
-            if (start is not null && end is not null)
-            {
-                matches.Add(new SearchMatch(start, end));
-            }
-
-            offset = matchIndex + 1;
-        }
-
-        return matches;
-    }
-
-    private static void AppendSearchableInlines(
-        InlineCollection inlines,
-        StringBuilder text,
-        ICollection<TextPointer?> starts,
-        ICollection<TextPointer?> ends)
-    {
-        foreach (Inline inline in inlines)
-        {
-            switch (inline)
-            {
-                case Run run:
-                    var runText = run.Text ?? string.Empty;
-                    for (var index = 0; index < runText.Length; index++)
-                    {
-                        text.Append(runText[index]);
-                        starts.Add(run.ContentStart.GetPositionAtOffset(index, LogicalDirection.Forward));
-                        ends.Add(run.ContentStart.GetPositionAtOffset(index + 1, LogicalDirection.Forward));
-                    }
-                    break;
-                case Span span:
-                    AppendSearchableInlines(span.Inlines, text, starts, ends);
-                    break;
-                default:
-                    AppendSearchSeparator(text, starts, ends);
-                    break;
-            }
-        }
-    }
-
-    private static void AppendSearchSeparator(
-        StringBuilder text,
-        ICollection<TextPointer?> starts,
-        ICollection<TextPointer?> ends)
-    {
-        text.Append('\n');
-        starts.Add(null);
-        ends.Add(null);
     }
 
     private void FontFamilyCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1013,9 +1026,9 @@ public partial class MainWindow : Window
         }
 
         var confirmed = AppRuntimeOptions.IsTestMode ||
-            MessageBox.Show(
-                "現在のページを削除します。本文と書式は元に戻せません。\n\n削除してよろしいですか？",
-                "罫彩 - ページを削除",
+            NoteDialog.Show(
+                UiText.ConfirmDeletePage,
+                UiText.DeletePageTitle,
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning,
                 MessageBoxResult.No) == MessageBoxResult.Yes;
@@ -1026,6 +1039,8 @@ public partial class MainWindow : Window
 
         CaptureCurrentPage();
         var removedIndex = _state.GetCurrentPageIndex();
+        _pageText.Remove(CurrentPage.Id);
+        _editorPageId = null;
         _state.Pages.RemoveAt(removedIndex);
         var nextIndex = Math.Min(removedIndex, _state.Pages.Count - 1);
         _state.CurrentPageId = _state.Pages[nextIndex].Id;
@@ -1033,7 +1048,7 @@ public partial class MainWindow : Window
         ScheduleSave();
     }
 
-    private void MoveToAdjacentPage(int offset)
+    private void MoveToAdjacentPage(int offset, bool fromSearch = false)
     {
         if (!CanMutatePersistedState)
         {
@@ -1048,18 +1063,37 @@ public partial class MainWindow : Window
 
         CaptureCurrentPage();
         _state.CurrentPageId = _state.Pages[destinationIndex].Id;
-        RestoreCurrentPageAfterSwitch();
+        RestoreCurrentPageAfterSwitch(fromSearch);
         ScheduleSave();
     }
 
-    private void RestoreCurrentPageAfterSwitch()
+    private void RestoreCurrentPageAfterSwitch(bool fromSearch = false)
     {
         _isSwitchingPage = true;
         try
         {
             ApplyTheme(CurrentPage.ThemeId);
-            LoadEditorContent(CurrentPage);
-            ClearUndoHistory();
+            if (_editorPageId is not null && (Editor.CanUndo || Editor.CanRedo))
+                _editedPages[_editorPageId] = Editor;
+            var cached = _editedPages.Remove(CurrentPage.Id, out var nextEditor);
+            nextEditor ??= new RichTextBox
+            {
+                Name = nameof(Editor),
+                Style = Editor.Style,
+                Document = new FlowDocument(new Paragraph()) { ColumnWidth = 1000 }
+            };
+            var menu = Editor.ContextMenu;
+            Editor.ContextMenu = null;
+            EditorHost.Child = null;
+            UnregisterName(nameof(Editor));
+            Editor = nextEditor;
+            RegisterName(nameof(Editor), Editor);
+            Editor.ContextMenu = menu;
+            EditorHost.Child = Editor;
+            Editor.ApplyTemplate();
+            _editorPageId = CurrentPage.Id;
+            if (!cached) InitializePageEditor(CurrentPage);
+            Paper.ScrollOffset = Editor.VerticalOffset;
         }
         finally
         {
@@ -1071,23 +1105,15 @@ public partial class MainWindow : Window
         UpdateUndoRedoControls();
         UpdatePageNavigationControls();
         UpdateMutationAvailability();
-        if (SearchPanel.Visibility == Visibility.Visible)
-        {
-            RefreshSearchResults(selectFirst: true);
-        }
+        if (!fromSearch && SearchPanel.Visibility == Visibility.Visible)
+            RefreshSearchResults(selectFirst: true, allowPageJump: false);
 
         if (_documentRestoreFailed)
         {
-            ShowStatus("本文を復元できません", sticky: true);
+            SetSaveStatus(UiText.BodyRestoreFailed);
         }
 
-        Editor.Focus();
-    }
-
-    private void ClearUndoHistory()
-    {
-        Editor.UndoLimit = 0;
-        Editor.UndoLimit = -1;
+        if (!fromSearch) Editor.Focus();
     }
 
     private void UpdatePageNavigationControls()
@@ -1128,27 +1154,27 @@ public partial class MainWindow : Window
         UpdatePageNavigationControls();
     }
 
-    private async void AutoStartCheck_Changed(object sender, RoutedEventArgs e)
+    internal async void AutoStartCheck_Changed(object sender, RoutedEventArgs e)
     {
         if (_isLoading || _isUpdatingAutoStartControl || AppRuntimeOptions.IsTestMode)
         {
             return;
         }
 
-        var enabled = AutoStartCheck.IsChecked == true;
+        var enabled = _preferences.AutoStartCheck.IsChecked == true;
         if (enabled)
         {
             var confirmationText = _runtimeProfile.StartupBackend == StartupBackend.PackagedStartupTask
-                ? "Windowsサインイン時の自動起動を有効にします。\n\n" +
-                  "Microsoft Store版のWindowsスタートアップ設定へ罫彩を登録します。\n\n" +
-                  "登録してよろしいですか？"
-                : "Windowsサインイン時の自動起動を有効にします。\n\n" +
-                  "現在のWindowsユーザーの自動起動設定へ、ローカルにコピーした署名済みの罫彩本体を登録します。" +
-                  "Google Drive上の保存データを読み書きできる状態になるまで最大10分待機します。\n\n" +
-                  "登録してよろしいですか？";
-            var confirmed = MessageBox.Show(
-                confirmationText,
-                "罫彩 - 自動起動の確認",
+                ? UiText.EnableStartup +
+                  UiText.StoreStartupInfo +
+                  UiText.ConfirmRegistration
+                : UiText.EnableStartup +
+                  UiText.PortableStartupInfo +
+                  UiText.StartupWaitInfo +
+                  UiText.ConfirmRegistration;
+            var confirmed = NoteDialog.Show(
+                SettingsOwner, confirmationText,
+                UiText.StartupTitle,
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Question,
                 MessageBoxResult.No);
@@ -1161,24 +1187,24 @@ public partial class MainWindow : Window
 
         try
         {
-            AutoStartCheck.IsEnabled = false;
+            _preferences.AutoStartCheck.IsEnabled = false;
             await _startupController.SetEnabledAsync(enabled);
             SetAutoStartCheckState(await _startupController.IsEnabledAsync());
-            ShowStatus(enabled ? "自動起動を登録しました" : "自動起動を解除しました");
+            ShowStatus(enabled ? UiText.StartupEnabled : UiText.StartupDisabled);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or
             SecurityException or COMException or System.Text.Json.JsonException)
         {
             SetAutoStartCheckState(!enabled);
-            MessageBox.Show(
-                $"自動起動の設定を変更できませんでした。\n通常の起動時には登録処理を行いません。\n\n{ex.Message}",
-                "罫彩",
+            NoteDialog.Show(
+                UiText.StartupFailed(ex.Message),
+                UiText.AppName,
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
         }
         finally
         {
-            AutoStartCheck.IsEnabled = true;
+            _preferences.AutoStartCheck.IsEnabled = true;
         }
     }
 
@@ -1187,7 +1213,7 @@ public partial class MainWindow : Window
         _isUpdatingAutoStartControl = true;
         try
         {
-            AutoStartCheck.IsChecked = enabled;
+            _preferences.AutoStartCheck.IsChecked = enabled;
         }
         finally
         {
@@ -1195,16 +1221,16 @@ public partial class MainWindow : Window
         }
     }
 
-    private void OpenDataFolderButton_Click(object sender, RoutedEventArgs e)
+    internal void OpenDataFolderButton_Click(object sender, RoutedEventArgs e)
     {
         try
         {
-            Directory.CreateDirectory(_dataService.DataDirectory);
-            Process.Start(new ProcessStartInfo("explorer.exe", _dataService.DataDirectory) { UseShellExecute = true });
+            if (!Directory.Exists(_dataService.DataDirectory)) throw new DirectoryNotFoundException(UiText.StorageMissing);
+            Process.Start(new ProcessStartInfo(_dataService.DataDirectory) { UseShellExecute = true });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException or Win32Exception)
         {
-            MessageBox.Show($"保存場所を開けませんでした。\n\n{ex.Message}", "罫彩", MessageBoxButton.OK, MessageBoxImage.Warning);
+            NoteDialog.Show(UiText.OpenFolderFailed(ex.Message), UiText.AppName, MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -1215,9 +1241,10 @@ public partial class MainWindow : Window
         {
             UpdateFormattingButtons();
             UpdateUndoRedoControls();
+            if (_editorPageId is { } id) _pageText.Remove(id);
             if (SearchPanel.Visibility == Visibility.Visible)
             {
-                RefreshSearchResults(selectFirst: true);
+                RefreshSearchResults(selectFirst: false);
             }
 
             ScheduleSave();
@@ -1238,6 +1265,8 @@ public partial class MainWindow : Window
         if (e.OriginalSource is ScrollViewer)
         {
             Paper.ScrollOffset = e.VerticalOffset;
+            if (ReferenceEquals(sender, Editor) && (e.ExtentHeightChange != 0 || e.ViewportHeightChange != 0))
+                GrowToFitText();
         }
     }
 
@@ -1466,10 +1495,22 @@ public partial class MainWindow : Window
 
     private void ApplyDocumentLineLayout()
     {
+        // WPF assigns a full line of automatic space between newly created paragraphs.
+        Editor.Document.Resources[typeof(Paragraph)] = new Style(typeof(Paragraph))
+        {
+            Setters = { new Setter(Block.MarginProperty, new Thickness(0)) }
+        };
         Editor.Document.PagePadding = NotePagePadding;
         Editor.Document.LineHeight = NoteLineHeight;
         Editor.Document.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
         ApplyBlockLineLayout(Editor.Document.Blocks);
+    }
+
+    private static void ApplyListIndent(List list)
+    {
+        list.Margin = new Thickness(0);
+        list.Padding = new Thickness(list.FontSize, 0, 0, 0);
+        list.MarkerOffset = 2;
     }
 
     private static void ApplyBlockLineLayout(BlockCollection blocks)
@@ -1490,8 +1531,7 @@ public partial class MainWindow : Window
                     ApplyBlockLineLayout(section.Blocks);
                     break;
                 case List list:
-                    list.Margin = new Thickness(14, 0, 0, 0);
-                    list.MarkerOffset = 12;
+                    ApplyListIndent(list);
                     foreach (ListItem item in list.ListItems)
                     {
                         ApplyBlockLineLayout(item.Blocks);
@@ -1511,13 +1551,21 @@ public partial class MainWindow : Window
             fonts.FirstOrDefault();
     }
 
-    private void LoadEditorContent(NotePageState page)
+    private void InitializePageEditor(NotePageState page)
     {
+        Editor.InputBindings.Add(new KeyBinding(InsertTimestampCommand, TimestampGesture));
+        Editor.IsUndoEnabled = false;
         var result = DocumentPersistence.Restore(
             Editor.Document,
             page.RichTextXamlPackageBase64,
             page.RichTextRtfBase64);
+        if (result == DocumentRestoreResult.Empty && !string.IsNullOrEmpty(page.PlainText))
+        {
+            Editor.Document.Blocks.Clear();
+            Editor.Document.Blocks.Add(new Paragraph(new Run(page.PlainText)));
+        }
         ApplyDocumentLineLayout();
+        Editor.IsUndoEnabled = true;
         if (result == DocumentRestoreResult.Failed)
         {
             _documentRestoreFailed = true;
@@ -1525,28 +1573,34 @@ public partial class MainWindow : Window
         }
     }
 
-    private void ScheduleSave()
+    private void ScheduleSave(bool notesChanged = true)
     {
         if (_isLoading || _isClosing || _savingBlocked)
         {
             return;
         }
 
-        SaveStatusText.Text = "保存中…";
-        _statusTimer.Stop();
+        if (notesChanged)
+        {
+            _revision++;
+            SetSaveStatus(UiText.Saving);
+        }
         _saveTimer.Stop();
         _saveTimer.Start();
     }
 
-    private bool TrySave(bool showErrorDialog)
+    private async Task<bool> TrySaveAsync(bool showErrorDialog)
     {
         if (_savingBlocked)
         {
             return true;
         }
 
+        await _saveGate.WaitAsync();
+        var writingNote = false;
         try
         {
+            if (_sessionEnding || _isClosing) return false;
             var currentLayoutId = MonitorLayoutService.GetCurrentLayoutId();
             if (!_windowLayoutSession.IsDisplayTransition &&
                 !string.Equals(currentLayoutId, _windowLayoutSession.LayoutId, StringComparison.Ordinal))
@@ -1554,30 +1608,50 @@ public partial class MainWindow : Window
                 BeginDisplayTransition();
             }
 
-            CaptureState();
-            _dataService.Save(_state);
-            if (!_windowPlacementSavingBlocked && _windowLayoutSession.CanSavePlacement(currentLayoutId))
+            var revision = _revision;
+            if (_savedRevision != revision)
             {
-                _windowProfileService.Save(_windowLayoutSession.LayoutId, CaptureWindowPlacement());
-                _windowLayoutSession.MarkPlacementSaved();
+                CaptureState();
+                var snapshot = _state.Snapshot();
+                var service = _dataService;
+                writingNote = true;
+                await Task.Run(() => service.Save(snapshot));
+                writingNote = false;
+                _lockedSaveRetrySeconds = 0;
+                _savedRevision = revision;
+                _state.Version = snapshot.Version;
+                _state.LastSavedAt = snapshot.LastSavedAt;
+                if (_savedRevision == _revision) SetSaveStatus(UiText.Saved);
             }
-            ShowStatus("保存済み");
+            if (_sessionEnding || _isClosing) return false;
+            await SavePendingPlacementAsync();
             return true;
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or InvalidOperationException or
             ArgumentException or NotSupportedException or System.Text.Json.JsonException)
         {
-            ShowStatus("保存できません", sticky: true);
-            if (showErrorDialog)
+            // Win32 sharing and byte-range locks can clear without another edit. A content conflict requires review.
+            var locked = writingNote && ex is IOException { HResult: unchecked((int)0x80070020) or unchecked((int)0x80070021) };
+            _lockedSaveRetrySeconds = locked ? Math.Clamp(_lockedSaveRetrySeconds * 2, 5, 60) : 0;
+            if (locked) _nextLockedSaveRetry = Environment.TickCount64 + _lockedSaveRetrySeconds * 1000L;
+            if (_savedRevision != _revision)
+                SetSaveStatus(locked ? UiText.UnsavedLocked : UiText.UnsavedCheckStorage, ex.Message);
+            else
+                ShowStatus(UiText.PositionSaveError, sticky: true);
+            if (showErrorDialog && !_sessionEnding)
             {
-                MessageBox.Show(
-                    $"付箋またはウィンドウ位置を保存できないため、アプリを閉じませんでした。\n保存先: {_dataService.DataDirectory}\n\n{ex.Message}",
-                    "罫彩",
+                NoteDialog.Show(
+                    UiText.ExitSaveFailed(_dataService.DataDirectory, ex.Message),
+                    UiText.AppName,
                     MessageBoxButton.OK,
                     MessageBoxImage.Warning);
             }
 
             return false;
+        }
+        finally
+        {
+            _saveGate.Release();
         }
     }
 
@@ -1597,6 +1671,26 @@ public partial class MainWindow : Window
         page.PlainText = document.PlainText;
     }
 
+    // Caller holds _saveGate. Capture coordinates and layout together, after any asynchronous note write.
+    private async Task SavePendingPlacementAsync()
+    {
+        if (_windowPlacementSavingBlocked || !_windowLayoutSession.PlacementDirty) return;
+        var layout = MonitorLayoutService.GetCurrentLayoutId();
+        if (!_windowLayoutSession.CanSavePlacement(layout)) return;
+        var generation = _placementRevision;
+        var placement = CaptureWindowPlacement();
+        var pixels = WindowState == WindowState.Normal ? WindowPlacementService.GetNativeBounds(this) : Rect.Empty;
+        var desktop = pixels.IsEmpty ? null : new DesktopBounds((int)pixels.X, (int)pixels.Y, (int)pixels.Width, (int)pixels.Height);
+        await Task.Run(() => _windowProfileService.Save(layout, placement, desktop));
+        if (_placementRevision == generation && _windowLayoutSession.LayoutId == layout)
+        {
+            _windowLayoutSession.MarkPlacementSaved();
+            _placementWarning = null;
+            PlacementButton.ToolTip = UiText.PositionHint;
+            if (SaveStatusText.Text == UiText.PositionSaveError) SaveStatusText.Text = _saveStatus;
+        }
+    }
+
     private WindowStateData CaptureWindowPlacement()
     {
         var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
@@ -1609,9 +1703,22 @@ public partial class MainWindow : Window
         };
     }
 
-    private WindowProfileLoadResult LoadAndApplyWindowProfile(string layoutId)
+    private async Task<WindowProfileLoadResult> ReadWindowProfileAsync(string layoutId)
     {
-        var result = _windowProfileService.LoadOrMigrate(layoutId, _state.Window);
+        var legacy = _state.Window;
+        await _saveGate.WaitAsync();
+        try
+        {
+            return await Task.Run(() => _windowProfileService.LoadOrMigrate(layoutId, legacy));
+        }
+        finally
+        {
+            _saveGate.Release();
+        }
+    }
+
+    private void ApplyWindowProfile(WindowProfileLoadResult result)
+    {
         _windowPlacementSavingBlocked = !result.CanSave;
         var savedPlacement = result.Placement ?? new WindowStateData();
         var bounds = WindowPlacementService.GetRestoredBounds(savedPlacement);
@@ -1625,10 +1732,15 @@ public partial class MainWindow : Window
                 WindowState = WindowState.Normal;
             }
 
-            Left = bounds.Left;
-            Top = bounds.Top;
-            Width = bounds.Width;
-            Height = bounds.Height;
+            var desktop = result.DesktopBounds;
+            if (desktop is not { Width: > 0, Height: > 0 } ||
+                !WindowPlacementService.TryRestoreDesktopBounds(this, desktop))
+            {
+                Left = bounds.Left;
+                Top = bounds.Top;
+                Width = bounds.Width;
+                Height = bounds.Height;
+            }
             WindowPlacementService.EnsureVisible(this);
 
             if (previousState == WindowState.Maximized)
@@ -1641,33 +1753,36 @@ public partial class MainWindow : Window
             _isRestoringWindowPlacement = false;
         }
 
-        return result;
     }
 
-    private void ApplyStableWindowLayout(string layoutId, bool scheduleSave)
+    private async void ApplyStableWindowLayout(string layoutId, bool scheduleSave)
     {
         if (_isClosing)
         {
             return;
         }
 
-        _saveTimer.Stop();
-        var result = LoadAndApplyWindowProfile(layoutId);
+        var generation = ++_placementRevision;
+        var result = await ReadWindowProfileAsync(layoutId);
+        if (generation != _placementRevision || _sessionEnding || _isClosing) return;
+        ApplyWindowProfile(result);
         _windowLayoutSession.ApplyStableLayout(layoutId, result.NeedsSave);
         if (!string.IsNullOrWhiteSpace(result.Warning))
         {
-            ShowStatus("位置設定エラー", sticky: true);
+            SetSaveStatus(UiText.PositionError);
         }
         else if (scheduleSave && result.NeedsSave)
         {
-            ScheduleSave();
+            ScheduleSave(notesChanged: false);
         }
     }
 
     private void RestoreCurrentWindowLayout()
     {
-        _displayStabilizationTimer.Stop();
-        ApplyStableWindowLayout(MonitorLayoutService.GetCurrentLayoutId(), scheduleSave: true);
+        var current = MonitorLayoutService.GetCurrentLayoutId();
+        if (_windowLayoutSession.IsDisplayTransition ||
+            (_windowLayoutSession.PlacementDirty && current == _windowLayoutSession.LayoutId)) return;
+        ApplyStableWindowLayout(current, scheduleSave: true);
     }
 
     private void MarkUserPlacementChanged()
@@ -1680,15 +1795,25 @@ public partial class MainWindow : Window
         _windowLayoutSession.MarkUserPlacementChanged();
         if (_windowLayoutSession.PlacementDirty)
         {
-            ScheduleSave();
+            _placementRevision++;
+            ScheduleSave(notesChanged: false);
         }
+    }
+
+    private void SetSaveStatus(string message, string? detail = null)
+    {
+        _saveStatus = message;
+        _statusTimer.Stop();
+        SaveStatusText.Text = message;
+        SaveStatusText.ToolTip = detail;
     }
 
     private void ShowStatus(string message, bool sticky = false)
     {
+        if (_savingBlocked || _revision != _savedRevision || SaveStatusText.ToolTip is not null) return;
         SaveStatusText.Text = message;
         _statusTimer.Stop();
-        if (!sticky && message != "保存済み")
+        if (!sticky)
         {
             _statusTimer.Start();
         }

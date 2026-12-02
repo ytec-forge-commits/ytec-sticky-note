@@ -66,7 +66,7 @@ public sealed class AppState : IJsonOnDeserialized
 
         if (Pages.Any(page => page is null))
         {
-            throw new JsonException("ページ一覧に壊れたページが含まれています。");
+            throw new JsonException(UiText.InvalidPage);
         }
 
         var identifiers = new HashSet<string>(StringComparer.Ordinal);
@@ -99,7 +99,7 @@ public sealed class AppState : IJsonOnDeserialized
     {
         if (Pages is not null && Pages.Count > MaximumPageCount)
         {
-            throw new JsonException($"ページ数が上限（{MaximumPageCount}ページ）を超えています。");
+            throw new JsonException(UiText.PageLimit(MaximumPageCount));
         }
 
         long totalCharacters = 0;
@@ -115,7 +115,7 @@ public sealed class AppState : IJsonOnDeserialized
             {
                 if (page is null)
                 {
-                    throw new JsonException("ページ一覧に壊れたページが含まれています。");
+                    throw new JsonException(UiText.InvalidPage);
                 }
 
                 AddLength(page.RichTextRtfBase64);
@@ -131,7 +131,7 @@ public sealed class AppState : IJsonOnDeserialized
             totalCharacters = checked(totalCharacters + (value?.Length ?? 0));
             if (totalCharacters > MaximumTotalContentCharacters)
             {
-                throw new JsonException("保存する本文データが大きすぎます。");
+                throw new JsonException(UiText.ContentLimit);
             }
         }
     }
@@ -143,6 +143,13 @@ public sealed class AppState : IJsonOnDeserialized
         RichTextXamlPackageBase64 = page.RichTextXamlPackageBase64;
         PlainText = page.PlainText;
         ThemeId = page.ThemeId;
+    }
+
+    internal AppState Snapshot()
+    {
+        var snapshot = (AppState)MemberwiseClone();
+        snapshot.Pages = Pages.Select(page => page.Snapshot()).ToList();
+        return snapshot;
     }
 
     void IJsonOnDeserialized.OnDeserialized() => NormalizePages();
@@ -167,6 +174,8 @@ public sealed class NotePageState
     public string PlainText { get; set; } = string.Empty;
 
     public string ThemeId { get; set; } = "lemon";
+
+    internal NotePageState Snapshot() => (NotePageState)MemberwiseClone();
 }
 
 public sealed class WindowStateData

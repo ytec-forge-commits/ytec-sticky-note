@@ -1,4 +1,5 @@
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using YtecStickyNote.Models;
@@ -18,10 +19,14 @@ public sealed class PortableDataService
         encoderShouldEmitUTF8Identifier: false,
         throwOnInvalidBytes: true);
 
-    public PortableDataService(string? baseDirectory = null)
+    private readonly bool _requireExisting;
+    private byte[]? _savedHash;
+
+    public PortableDataService(string? baseDirectory = null, string? dataDirectory = null)
     {
         BaseDirectory = Path.GetFullPath(baseDirectory ?? AppContext.BaseDirectory);
-        DataDirectory = Path.Combine(BaseDirectory, "data");
+        _requireExisting = dataDirectory is not null;
+        DataDirectory = dataDirectory is null ? Path.Combine(BaseDirectory, "data") : Path.GetFullPath(dataDirectory);
         StateFilePath = Path.Combine(DataDirectory, "sticky-note.json");
         BackupFilePath = StateFilePath + ".bak";
     }
@@ -36,38 +41,135 @@ public sealed class PortableDataService
 
     public LoadResult Load()
     {
-        if (!File.Exists(StateFilePath))
-        {
-            return new LoadResult(new AppState(), false, true, null);
-        }
-
         try
         {
             var fileBytes = ReadStateFileBytes();
-            using var memory = new MemoryStream(fileBytes, writable: false);
-            using var reader = new StreamReader(memory, StrictUtf8, detectEncodingFromByteOrderMarks: true);
-            var json = reader.ReadToEnd();
-            using (var document = JsonDocument.Parse(json))
-            {
-                ValidateStateProperties(document.RootElement);
-            }
-            var state = JsonSerializer.Deserialize<AppState>(json, JsonOptions) ?? new AppState();
-            if (state.Version > AppState.CurrentVersion)
-            {
-                return new LoadResult(new AppState(), true, false, "保存データがこのアプリより新しい形式です。安全のため編集と保存を停止しました。元データは変更していません。");
-            }
-
-            state.Window ??= new WindowStateData();
-            state.ThemeId = NoteTheme.Find(state.ThemeId).Id;
+            var state = Parse(fileBytes);
+            _savedHash = SHA256.HashData(fileBytes);
             return new LoadResult(state, true, true, null);
+        }
+        catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException && !_requireExisting &&
+                                     _savedHash is null && !HasBackups(null))
+        {
+            return new LoadResult(new AppState(), false, true, null);
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or DecoderFallbackException)
         {
-            return new LoadResult(new AppState(), true, false, $"保存データを読み込めませんでした。安全のため編集と保存を停止しました。元データは変更していません。{ex.Message}");
+            return new LoadResult(new AppState(), true, false, UiText.LoadDataFailed(ex.Message));
         }
     }
 
+    internal static AppState Parse(byte[] fileBytes) => Parse(fileBytes, out _);
+
+    internal static AppState Parse(byte[] fileBytes, out bool hasSavedAt)
+    {
+        using var memory = new MemoryStream(fileBytes, writable: false);
+        using var reader = new StreamReader(memory, StrictUtf8, detectEncodingFromByteOrderMarks: true);
+        var json = reader.ReadToEnd();
+        using (var document = JsonDocument.Parse(json))
+        {
+            ValidateStateProperties(document.RootElement);
+            hasSavedAt = document.RootElement.EnumerateObject().Any(p => p.Name.Equals(nameof(AppState.LastSavedAt), StringComparison.OrdinalIgnoreCase));
+        }
+        var state = JsonSerializer.Deserialize<AppState>(json, JsonOptions) ?? new AppState();
+        if (state.Version > AppState.CurrentVersion)
+        {
+            throw new InvalidDataException(UiText.NewerFormat);
+        }
+
+        state.Window ??= new WindowStateData();
+        state.ThemeId = NoteTheme.Find(state.ThemeId).Id;
+        return state;
+    }
+
+    internal byte[] GetSavedBytes()
+    {
+        var bytes = ReadStateFileBytes();
+        if (_savedHash is null || !SHA256.HashData(bytes).AsSpan().SequenceEqual(_savedHash))
+        {
+            throw new IOException(UiText.NoteConflict);
+        }
+        return bytes;
+    }
+
+    internal bool HasExternalChange(ref (long Size, long Modified)? lastChecked)
+    {
+        var expected = _savedHash;
+        if (expected is null) return false;
+        var info = new FileInfo(StateFilePath);
+        if (!info.Exists) return true;
+        var stamp = (info.Length, info.LastWriteTimeUtc.Ticks);
+        if (lastChecked == stamp) return false;
+        if (!SHA256.HashData(ReadStateFileBytes()).AsSpan().SequenceEqual(expected)) return true;
+        lastChecked = stamp;
+        return false;
+    }
+
     public void Save(AppState state)
+    {
+        var previousVersion = state.Version;
+        var savedAt = DateTimeOffset.Now;
+        var jsonBytes = Serialize(state, savedAt);
+        if (!_requireExisting && _savedHash is null)
+        {
+            Directory.CreateDirectory(DataDirectory);
+        }
+        using var writeLock = new FileStream(Path.Combine(DataDirectory, ".keisai-write.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        var tempFile = StateFilePath + $".{Guid.NewGuid():N}.tmp";
+        try
+        {
+            WriteStagedFile(tempFile, jsonBytes);
+            if (_savedHash is not null)
+            {
+                var original = GetSavedBytes();
+                RetainHistory(original);
+                RetainHistory(jsonBytes);
+                if (previousVersion < AppState.CurrentVersion)
+                {
+                    var migrationBackupPath = $"{StateFilePath}.v{Math.Max(0, previousVersion)}.bak";
+                    if (!File.Exists(migrationBackupPath))
+                    {
+                        File.Copy(StateFilePath, migrationBackupPath, overwrite: false);
+                    }
+                }
+                var backupStage = BackupFilePath + $".{Guid.NewGuid():N}.tmp";
+                try
+                {
+                    WriteStagedFile(backupStage, original);
+                    File.Move(backupStage, BackupFilePath, overwrite: true);
+                }
+                finally
+                {
+                    File.Delete(backupStage);
+                }
+                // Drive may have delivered another revision while writing the history.
+                GetSavedBytes();
+                File.Move(tempFile, StateFilePath, overwrite: true);
+            }
+            else
+            {
+                if (_requireExisting || HasBackups(tempFile))
+                {
+                    throw new IOException(UiText.OriginalUnverified);
+                }
+                RetainHistory(jsonBytes);
+                File.Move(tempFile, StateFilePath);
+            }
+
+            _savedHash = SHA256.HashData(jsonBytes);
+            state.Version = AppState.CurrentVersion;
+            state.LastSavedAt = savedAt;
+        }
+        finally
+        {
+            if (File.Exists(tempFile))
+            {
+                File.Delete(tempFile);
+            }
+        }
+    }
+
+    internal static byte[] Serialize(AppState state, DateTimeOffset savedAt)
     {
         ArgumentNullException.ThrowIfNull(state);
 
@@ -75,7 +177,6 @@ public sealed class PortableDataService
         state.ValidateResourceLimits();
         var previousVersion = state.Version;
         var previousLastSavedAt = state.LastSavedAt;
-        var savedAt = DateTimeOffset.Now;
         byte[] jsonBytes;
         try
         {
@@ -90,48 +191,50 @@ public sealed class PortableDataService
         }
         if (jsonBytes.Length > MaximumStateFileBytes)
         {
-            throw new InvalidDataException("保存データが大きすぎるため保存できません。");
+            throw new InvalidDataException(UiText.SaveSizeLimit);
         }
 
-        Directory.CreateDirectory(DataDirectory);
-        if (File.Exists(StateFilePath) && previousVersion < AppState.CurrentVersion)
-        {
-            var migrationBackupPath = $"{StateFilePath}.v{Math.Max(0, previousVersion)}.bak";
-            if (!File.Exists(migrationBackupPath))
-            {
-                File.Copy(StateFilePath, migrationBackupPath, overwrite: false);
-            }
-        }
+        return jsonBytes;
+    }
 
-        var tempFile = StateFilePath + ".tmp";
-        File.WriteAllBytes(tempFile, jsonBytes);
+    internal static void WriteStagedFile(string path, byte[] bytes)
+    {
+        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        stream.Write(bytes);
+        stream.Flush(flushToDisk: true);
+    }
 
+    public string HistoryDirectory => Path.Combine(DataDirectory, "sticky-note-history");
+
+    private void RetainHistory(byte[] bytes)
+    {
+        Directory.CreateDirectory(HistoryDirectory);
+        var path = Path.Combine(HistoryDirectory, Convert.ToHexString(SHA256.HashData(bytes)) + ".json");
+        if (File.Exists(path)) return;
+        var staged = path + $".{Guid.NewGuid():N}.tmp";
         try
         {
-            if (File.Exists(StateFilePath))
-            {
-                File.Copy(StateFilePath, BackupFilePath, true);
-            }
-
-            File.Move(tempFile, StateFilePath, true);
-            state.Version = AppState.CurrentVersion;
-            state.LastSavedAt = savedAt;
+            WriteStagedFile(staged, bytes);
+            File.Move(staged, path);
         }
         finally
         {
-            if (File.Exists(tempFile))
-            {
-                File.Delete(tempFile);
-            }
+            File.Delete(staged);
         }
     }
 
-    private byte[] ReadStateFileBytes()
+    private bool HasBackups(string? ownTemp) => Directory.Exists(DataDirectory) &&
+        (Directory.Exists(HistoryDirectory) || Directory.EnumerateFiles(DataDirectory, "sticky-note*")
+            .Any(path => !string.Equals(path, ownTemp, StringComparison.OrdinalIgnoreCase)));
+
+    private byte[] ReadStateFileBytes() => ReadBoundedFile(StateFilePath);
+
+    internal static byte[] ReadBoundedFile(string path)
     {
-        using var stream = new FileStream(StateFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         if (stream.Length > MaximumStateFileBytes)
         {
-            throw new InvalidDataException("保存データが大きすぎるため読み込めません。");
+            throw new InvalidDataException(UiText.LoadSizeLimit);
         }
 
         var bytes = new byte[(int)stream.Length];
@@ -149,7 +252,7 @@ public sealed class PortableDataService
 
         if (stream.ReadByte() != -1)
         {
-            throw new InvalidDataException("保存データが読込中に大きすぎる状態へ変化しました。");
+            throw new InvalidDataException(UiText.ReadSizeChanged);
         }
         return bytes;
     }
@@ -158,7 +261,7 @@ public sealed class PortableDataService
     {
         if (root.ValueKind != JsonValueKind.Object)
         {
-            return;
+            throw new JsonException(UiText.ExpectedJsonObject);
         }
 
         var pagesPropertyCount = 0;
@@ -169,12 +272,12 @@ public sealed class PortableDataService
             {
                 if (++versionPropertyCount > 1)
                 {
-                    throw new JsonException("Versionプロパティが重複しています。");
+                    throw new JsonException(UiText.DuplicateVersion);
                 }
 
                 if (property.Value.ValueKind != JsonValueKind.Number || !property.Value.TryGetInt32(out _))
                 {
-                    throw new JsonException("Versionプロパティは32ビット整数である必要があります。");
+                    throw new JsonException(UiText.InvalidVersion);
                 }
 
                 continue;
@@ -187,17 +290,17 @@ public sealed class PortableDataService
 
             if (++pagesPropertyCount > 1)
             {
-                throw new JsonException("Pagesプロパティが重複しています。");
+                throw new JsonException(UiText.DuplicatePages);
             }
 
             if (property.Value.ValueKind != JsonValueKind.Array)
             {
-                throw new JsonException("Pagesプロパティは配列である必要があります。");
+                throw new JsonException(UiText.InvalidPages);
             }
 
             if (property.Value.GetArrayLength() > AppState.MaximumPageCount)
             {
-                throw new JsonException($"ページ数が上限（{AppState.MaximumPageCount}ページ）を超えています。");
+                throw new JsonException(UiText.PageLimit(AppState.MaximumPageCount));
             }
         }
     }

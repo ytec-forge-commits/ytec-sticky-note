@@ -71,6 +71,9 @@ Copy-Item -LiteralPath (Join-Path $projectRoot 'NOTICE') -Destination (Join-Path
 Copy-Item -LiteralPath (Join-Path $projectRoot 'THIRD_PARTY_NOTICES.md') -Destination (Join-Path $stagingDirectory 'THIRD_PARTY_NOTICES.txt')
 Copy-Item -LiteralPath (Join-Path $projectRoot 'docs\PRIVACY.txt') -Destination (Join-Path $stagingDirectory 'PRIVACY.txt')
 Copy-Item -LiteralPath (Join-Path $projectRoot 'CHANGELOG.md') -Destination (Join-Path $stagingDirectory 'CHANGELOG.txt')
+Copy-Item -LiteralPath (Join-Path $projectRoot 'docs\README-PORTABLE.en.txt') -Destination (Join-Path $stagingDirectory 'README.en.txt')
+Copy-Item -LiteralPath (Join-Path $projectRoot 'PRIVACY.en.md') -Destination (Join-Path $stagingDirectory 'PRIVACY.en.txt')
+Copy-Item -LiteralPath (Join-Path $projectRoot 'output\pdf\Keisai-Manual-en.pdf') -Destination $stagingDirectory
 Copy-Item -LiteralPath $manualPath -Destination (Join-Path $stagingDirectory $manualFileName)
 & (Join-Path $PSScriptRoot 'collect-third-party-licenses.ps1') `
     -DestinationRoot (Join-Path $stagingDirectory 'third-party-licenses') `

@@ -67,7 +67,7 @@ public static class DocumentPersistence
         range.Save(stream, format);
         if (stream.Length > MaximumDecodedDocumentBytes)
         {
-            throw new InvalidDataException("本文データが大きすぎるため保存できません。");
+            throw new InvalidDataException(UiText.DocumentTooLarge);
         }
         return Convert.ToBase64String(stream.ToArray());
     }
@@ -146,7 +146,7 @@ public static class DocumentPersistence
         using var archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: false);
         if (archive.Entries.Count == 0 || archive.Entries.Count > MaximumPackageEntries)
         {
-            throw new InvalidDataException("本文パッケージの項目数が上限を超えています。");
+            throw new InvalidDataException(UiText.TooManyEntries);
         }
 
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -163,7 +163,7 @@ public static class DocumentPersistence
                 !names.Add(entry.FullName) ||
                 entry.Length > MaximumDecodedDocumentBytes)
             {
-                throw new InvalidDataException("本文パッケージに不正または過大な項目があります。");
+                throw new InvalidDataException(UiText.InvalidPackageEntry);
             }
 
             long entryBytes = 0;
@@ -180,7 +180,7 @@ public static class DocumentPersistence
                 totalExpandedBytes = checked(totalExpandedBytes + read);
                 if (entryBytes > MaximumDecodedDocumentBytes || totalExpandedBytes > MaximumDecodedDocumentBytes)
                 {
-                    throw new InvalidDataException("本文パッケージの展開後サイズが上限を超えています。");
+                    throw new InvalidDataException(UiText.ExpandedSizeLimit);
                 }
             }
 
@@ -213,7 +213,7 @@ public static class DocumentPersistence
         {
             if (++totalMarkupNodes > MaximumDocumentNodes || reader.Depth > MaximumDocumentDepth)
             {
-                throw new InvalidDataException("本文パッケージのXML構造が複雑すぎます。");
+                throw new InvalidDataException(UiText.XmlTooComplex);
             }
         }
     }
@@ -228,7 +228,7 @@ public static class DocumentPersistence
             var (node, depth) = pending.Pop();
             if (++nodes > MaximumDocumentNodes || depth > MaximumDocumentDepth)
             {
-                throw new InvalidDataException("本文の構造が複雑すぎます。");
+                throw new InvalidDataException(UiText.DocumentTooComplex);
             }
 
             foreach (var child in LogicalTreeHelper.GetChildren(node).OfType<DependencyObject>())

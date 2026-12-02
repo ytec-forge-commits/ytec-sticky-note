@@ -1,0 +1,47 @@
+<Window x:Class="YtecStickyNote.HistoryPreviewWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:local="clr-namespace:YtecStickyNote"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Language="{x:Static local:UiLanguage.DocumentLanguage}"
+        Title="{x:Static local:UiText.CompareHistory}" Width="780" Height="510" MinWidth="360" MinHeight="350"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" Background="#FFFDF8"
+        FontFamily="Yu Gothic UI, Meiryo UI" Loaded="Window_Loaded" Closed="Window_Closed">
+    <Border Background="#FFFDF8" Padding="16">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/><RowDefinition Height="2*"/><RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <DockPanel Margin="0,0,0,8">
+            <Button x:Name="AddFiles" DockPanel.Dock="Right" Content="{x:Static local:UiText.AddHistory}" Padding="8,4" Click="AddFiles_Click"/>
+            <TextBlock x:Name="Heading" TextWrapping="Wrap" Text="{x:Static local:UiText.SelectNote}" FontWeight="SemiBold" FontSize="16" VerticalAlignment="Center"/>
+        </DockPanel>
+        <DataGrid x:Name="Candidates" Grid.Row="1" IsReadOnly="True" AutoGenerateColumns="False"
+                  CanUserAddRows="False" CanUserReorderColumns="False" SelectionMode="Single"
+                  Background="White" RowHeight="30" ColumnHeaderHeight="30" HeadersVisibility="Column" GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#E4DFD2"
+                  AlternatingRowBackground="#FAF8F1" SelectionChanged="Candidates_SelectionChanged"
+                  AutomationProperties.Name="{x:Static local:UiText.RestoreCandidates}">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="{x:Static local:UiText.SavedTime}" Binding="{Binding DisplayTime}" SortMemberPath="SavedAt" Width="145"/>
+                <DataGridTextColumn Header="{x:Static local:UiText.PagesColumn}" Binding="{Binding PageCount}" Width="65"/>
+                <DataGridTextColumn Header="{x:Static local:UiText.PreviewColumn}" Binding="{Binding Excerpt}" Width="*" MinWidth="100"/>
+            </DataGrid.Columns>
+        </DataGrid>
+        <TextBlock x:Name="SourcePath" Grid.Row="2" Margin="0,8,0,4" TextTrimming="CharacterEllipsis"
+                   ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+        <ListBox x:Name="PagePreviews" Grid.Row="3" SelectionChanged="PagePreviews_SelectionChanged" AutomationProperties.Name="{x:Static local:UiText.PagePreviews}">
+            <ListBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" Margin="4,2"/></DataTemplate></ListBox.ItemTemplate>
+            <ListBox.Resources><Style TargetType="ScrollViewer"><Setter Property="HorizontalScrollBarVisibility" Value="Disabled"/></Style></ListBox.Resources>
+        </ListBox>
+        <StackPanel Grid.Row="4" Margin="0,6">
+            <TextBlock x:Name="Usage" TextWrapping="Wrap" FontWeight="SemiBold"/>
+            <TextBlock x:Name="Status" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+        </StackPanel>
+        <WrapPanel Grid.Row="5" HorizontalAlignment="Right">
+            <Button Content="{x:Static local:UiText.Cancel}" IsCancel="True" Padding="10,5" Margin="0,0,8,0"/>
+            <Button x:Name="AppendPage" Content="{x:Static local:UiText.AppendPage}" Padding="10,5" Margin="0,0,8,0" IsEnabled="False" Click="AppendPage_Click"/>
+            <Button x:Name="Choose" Content="{x:Static local:UiText.RestoreAll}" Padding="10,5" IsDefault="True" IsEnabled="False" Click="Choose_Click"/>
+        </WrapPanel>
+    </Grid>
+    </Border>
+</Window>

@@ -1,6 +1,6 @@
 # Third-party notices
 
-罫彩 1.6.0 は、以下の第三者ソフトウェアを実行時または生成時に利用します。直接配布ZIPとStore用MSIXには、この文書に加えて `third-party-licenses/`（MSIXでは `legal/third-party-licenses/`）を同梱し、実際に使用した.NETのライセンス本文・NOTICE・版別インベントリを保存します。
+罫彩 1.7.0 は、以下の第三者ソフトウェアを実行時または生成時に利用します。直接配布ZIPとStore用MSIXには、この文書に加えて `third-party-licenses/`（MSIXでは `legal/third-party-licenses/`）を同梱し、実際に使用した.NETのライセンス本文・NOTICE・版別インベントリを保存します。
 
 ## 配布物に含まれる実行時コンポーネント
 

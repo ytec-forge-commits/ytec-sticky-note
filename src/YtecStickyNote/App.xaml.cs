@@ -18,13 +18,15 @@ public partial class App : WpfApplication
 
     protected override async void OnStartup(StartupEventArgs e)
     {
+        var profile = Services.AppRuntimeProfile.Detect();
+        UiLanguage.Initialize(Services.StorageLocationService.ForProfile(profile).SettingsDirectory);
         base.OnStartup(e);
 
         DispatcherUnhandledException += (_, args) =>
         {
-            MessageBox.Show(
-                $"予期しないエラーが発生しました。\n\n{args.Exception.Message}",
-                "罫彩",
+            NoteDialog.Show(
+                UiText.UnexpectedError(args.Exception.Message),
+                UiText.AppName,
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
             args.Handled = true;
@@ -32,9 +34,11 @@ public partial class App : WpfApplication
 
         if (AppRuntimeOptions.ShouldWaitForStartupData)
         {
-            var ready = await Services.StartupDataAvailability.WaitUntilReadyAsync(
-                AppRuntimeOptions.StartupDataRoot!,
-                AppRuntimeOptions.StartupWaitTimeout);
+            var ready = await WaitForStartupDataAsync();
+            if (Dispatcher.HasShutdownStarted)
+            {
+                return;
+            }
             if (!ready)
             {
                 Shutdown();
@@ -49,9 +53,9 @@ public partial class App : WpfApplication
         _ownsSingleInstanceMutex = isFirstInstance;
         if (!isFirstInstance)
         {
-            MessageBox.Show(
-                "罫彩はすでに起動しています。\nタスクトレイのアイコンから表示できます。",
-                "罫彩",
+            NoteDialog.Show(
+                UiText.AlreadyRunning,
+                UiText.AppName,
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
             Shutdown();
@@ -60,7 +64,11 @@ public partial class App : WpfApplication
 
         _mainWindow = new MainWindow();
         MainWindow = _mainWindow;
-        SessionEnding += App_SessionEnding;
+        if (AppRuntimeOptions.TestDisplay is string display && !_mainWindow.TrySetInitialTestDisplay(display))
+        {
+            Shutdown(1);
+            return;
+        }
         _mainWindow.Show();
         try
         {
@@ -70,9 +78,9 @@ public partial class App : WpfApplication
         {
             _mainWindow.EnableTaskbarFallback();
             ShutdownMode = ShutdownMode.OnMainWindowClose;
-            MessageBox.Show(
-                $"タスクトレイを準備できなかったため、タスクバーへ表示します。\n\n{ex.Message}",
-                "罫彩",
+            NoteDialog.Show(
+                UiText.TrayUnavailable(ex.Message),
+                UiText.AppName,
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
         }
@@ -82,14 +90,14 @@ public partial class App : WpfApplication
     {
         _trayDrawingIcon = LoadTrayIcon();
 
-        var showItem = new Forms.ToolStripMenuItem("罫彩を表示");
+        var showItem = new Forms.ToolStripMenuItem(UiText.ShowNote);
         showItem.Click += (_, _) => Dispatcher.Invoke(ShowMainWindow);
 
-        var hideItem = new Forms.ToolStripMenuItem("罫彩を隠す");
+        var hideItem = new Forms.ToolStripMenuItem(UiText.HideNote);
         hideItem.Click += (_, _) => Dispatcher.Invoke(() => _mainWindow?.HideToTray());
 
-        var exitItem = new Forms.ToolStripMenuItem("終了");
-        exitItem.Click += (_, _) => Dispatcher.Invoke(ExitApplication);
+        var exitItem = new Forms.ToolStripMenuItem(UiText.Exit);
+        exitItem.Click += async (_, _) => await ExitApplicationAsync();
 
         _trayMenu = new Forms.ContextMenuStrip { ShowImageMargin = false };
         _trayMenu.Items.Add(showItem);
@@ -106,7 +114,7 @@ public partial class App : WpfApplication
         _trayIcon = new Forms.NotifyIcon
         {
             Icon = _trayDrawingIcon,
-            Text = "罫彩",
+            Text = UiText.AppName,
             ContextMenuStrip = _trayMenu,
             Visible = true
         };
@@ -121,15 +129,18 @@ public partial class App : WpfApplication
 
     private static Icon LoadTrayIcon()
     {
-        var executablePath = Path.Combine(AppContext.BaseDirectory, "YTEC-Sticky-Note.exe");
-        return Icon.ExtractAssociatedIcon(executablePath) ?? (Icon)SystemIcons.Application.Clone();
+        var resource = WpfApplication.GetResourceStream(new Uri("pack://application:,,,/YTEC-Sticky-Note;component/Assets/app-icon.ico"));
+        if (resource is null) return (Icon)SystemIcons.Application.Clone();
+        using var stream = resource.Stream;
+        using var icon = new Icon(stream);
+        return (Icon)icon.Clone();
     }
 
     private void ShowMainWindow() => _mainWindow?.RestoreFromTray();
 
-    private void ExitApplication()
+    private async Task ExitApplicationAsync()
     {
-        if (_mainWindow is not null && !_mainWindow.TryExitApplication())
+        if (_mainWindow is not null && !await _mainWindow.TryExitApplicationAsync())
         {
             return;
         }
@@ -141,24 +152,38 @@ public partial class App : WpfApplication
         Shutdown();
     }
 
-    private void App_SessionEnding(object sender, SessionEndingCancelEventArgs e)
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
     {
-        if (_mainWindow is not null && !_mainWindow.TryExitApplication())
+        // WPF calls Shutdown after this notification returns. Closing handles local recovery.
+        base.OnSessionEnding(e);
+        if (!e.Cancel)
         {
-            e.Cancel = true;
-            return;
+            _mainWindow?.PrepareForSessionEnding();
         }
+    }
 
-        if (_trayIcon is not null)
+    private static async Task<bool> WaitForStartupDataAsync()
+    {
+        try
         {
-            _trayIcon.Visible = false;
+            return await Task.Run(() =>
+            {
+                var profile = Services.AppRuntimeProfile.Detect();
+                var location = Services.StorageLocationService.ForProfile(profile).Resolve();
+                return Services.StartupDataAvailability.WaitUntilReadyAsync(
+                    AppRuntimeOptions.StartupDataRoot!, AppRuntimeOptions.StartupWaitTimeout,
+                    notesDirectory: location.DataDirectory);
+            });
         }
-        Shutdown();
+        catch (Exception ex) when (YtecStickyNote.MainWindow.IsStorageError(ex))
+        {
+            // Open the window so the user can repair an invalid location setting.
+            return true;
+        }
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
-        SessionEnding -= App_SessionEnding;
         if (_trayIcon is not null)
         {
             _trayIcon.Visible = false;

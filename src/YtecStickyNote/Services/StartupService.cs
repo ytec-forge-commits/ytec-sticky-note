@@ -153,12 +153,12 @@ public sealed class StartupService
 
         if (!File.Exists(_sourceExecutablePath))
         {
-            throw new FileNotFoundException("自動起動へ登録する罫彩本体が見つかりません。", _sourceExecutablePath);
+            throw new FileNotFoundException(UiText.MissingExecutable, _sourceExecutablePath);
         }
 
         if (_sourceSigningCertificateRawData is null)
         {
-            throw new InvalidOperationException("罫彩本体の署名証明書を起動時に確認できませんでした。");
+            throw new InvalidOperationException(UiText.CertificateUnavailable);
         }
 
         EnsureCertificateMatchesCapturedSource(_sourceExecutablePath);
@@ -170,7 +170,7 @@ public sealed class StartupService
         WriteRegistration(cachedExecutable);
 
         using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath, true)
-            ?? throw new InvalidOperationException("Windowsの自動起動設定を開けません。");
+            ?? throw new InvalidOperationException(UiText.StartupSettingsUnavailable);
         var command = BuildCommand(cachedExecutable, _sourceApplicationDirectory);
         if (!string.Equals(key.GetValue(_valueName) as string, command, StringComparison.OrdinalIgnoreCase))
         {
@@ -223,7 +223,7 @@ public sealed class StartupService
                     verifiedManifest.ManifestDigest,
                     StringComparison.Ordinal))
             {
-                throw new InvalidDataException("コピー中に自動起動マニフェストが変更されました。");
+                throw new InvalidDataException(UiText.ManifestChanged);
             }
             var stagedExecutable = Path.Combine(stagingDirectory, Path.GetFileName(_sourceExecutablePath));
             EnsureCertificateMatchesCapturedSource(stagedExecutable);
@@ -257,7 +257,7 @@ public sealed class StartupService
                     verifiedManifest.ManifestDigest,
                     StringComparison.Ordinal))
             {
-                throw new InvalidDataException("配置後の自動起動マニフェストが一致しません。");
+                throw new InvalidDataException(UiText.ManifestCopyMismatch);
             }
             EnsureCertificateMatchesCapturedSource(cachedExecutable);
             return cachedExecutable;
@@ -293,7 +293,7 @@ public sealed class StartupService
             2,
             _sourceApplicationDirectory,
             Path.GetDirectoryName(cachedExecutable)
-                ?? throw new InvalidOperationException("ローカル自動起動用フォルダーを取得できません。"));
+                ?? throw new InvalidOperationException(UiText.CachePathUnavailable));
         var temporaryPath = RegistrationFilePath + ".tmp";
         File.WriteAllText(temporaryPath, JsonSerializer.Serialize(registration));
         File.Move(temporaryPath, RegistrationFilePath, overwrite: true);
@@ -303,11 +303,11 @@ public sealed class StartupService
     {
         if (!File.Exists(RegistrationFilePath))
         {
-            throw new FileNotFoundException("ローカル自動起動設定が見つかりません。", RegistrationFilePath);
+            throw new FileNotFoundException(UiText.RegistrationMissing, RegistrationFilePath);
         }
 
         return JsonSerializer.Deserialize<StartupRegistration>(File.ReadAllText(RegistrationFilePath))
-            ?? throw new InvalidDataException("ローカル自動起動設定を読み取れません。");
+            ?? throw new InvalidDataException(UiText.RegistrationUnreadable);
     }
 
     private bool IsDirectCacheChild(string path)
@@ -322,7 +322,7 @@ public sealed class StartupService
     {
         if (!Directory.Exists(sourceDirectory))
         {
-            throw new DirectoryNotFoundException($"罫彩の実行フォルダーが見つかりません: {sourceDirectory}");
+            throw new DirectoryNotFoundException(UiText.SourceFolderMissing(sourceDirectory));
         }
 
         return Directory.EnumerateFiles(sourceDirectory, "*", SearchOption.TopDirectoryOnly)
@@ -374,7 +374,7 @@ public sealed class StartupService
     {
         if (cachedExecutable.Contains('"') || sourceDirectory.Contains('"'))
         {
-            throw new ArgumentException("自動起動パスに利用できない文字が含まれています。");
+            throw new ArgumentException(UiText.InvalidStartupPath);
         }
 
         return $"{QuoteWindowsCommandLineArgument(cachedExecutable)} --startup-data-root {QuoteWindowsCommandLineArgument(sourceDirectory)} --startup-wait-for-data";
@@ -397,12 +397,12 @@ public sealed class StartupService
 
     private void EnsureCertificateMatchesCapturedSource(string executable)
     {
-        VerifyAuthenticodeIntegrity(executable, "罫彩本体");
-        using var certificate = GetSigningCertificate(executable, "罫彩本体");
+        VerifyAuthenticodeIntegrity(executable, UiText.ExecutableLabel);
+        using var certificate = GetSigningCertificate(executable, UiText.ExecutableLabel);
         if (_sourceSigningCertificateRawData is null || !HasCodeSigningUsage(certificate) ||
             !CryptographicOperations.FixedTimeEquals(certificate.RawData, _sourceSigningCertificateRawData))
         {
-            throw new InvalidOperationException("罫彩本体の署名者が、起動時に確認した署名者と一致しません。");
+            throw new InvalidOperationException(UiText.SignerChanged);
         }
     }
 
@@ -415,7 +415,7 @@ public sealed class StartupService
 
         try
         {
-            using var certificate = GetSigningCertificate(path, "罫彩本体");
+            using var certificate = GetSigningCertificate(path, UiText.ExecutableLabel);
             return HasCodeSigningUsage(certificate) ? certificate.RawData.ToArray() : null;
         }
         catch (InvalidOperationException)
@@ -435,7 +435,7 @@ public sealed class StartupService
         }
         catch (CryptographicException ex)
         {
-            throw new InvalidOperationException($"{description}のAuthenticode署名を読み取れません。", ex);
+            throw new InvalidOperationException(UiText.SignatureReadFailed(description), ex);
         }
     }
 
@@ -450,7 +450,7 @@ public sealed class StartupService
         var verificationResult = NativeAuthenticodeVerifier.Verify(path);
         if (verificationResult is not NativeAuthenticodeVerifier.Success and not NativeAuthenticodeVerifier.UntrustedRoot)
         {
-            throw new InvalidOperationException($"{description}のAuthenticode署名を検証できません。Windowsエラー: 0x{verificationResult:x8}");
+            throw new InvalidOperationException(UiText.SignatureVerificationFailed(description, verificationResult));
         }
     }
 
@@ -482,7 +482,7 @@ public sealed class StartupService
         var target = Path.GetFullPath(path);
         if (!target.StartsWith(cachePrefix, StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidOperationException($"自動起動キャッシュ外のフォルダー削除を拒否しました: {target}");
+            throw new InvalidOperationException(UiText.UnsafeCachePath(target));
         }
 
         try

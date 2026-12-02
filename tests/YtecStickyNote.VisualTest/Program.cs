@@ -16,6 +16,27 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+if (args is ["--language-restart", var languageRoot, var step] && int.TryParse(step, out var languageStep) &&
+    languageStep is >= 1 and <= 3 && Path.GetDirectoryName(Path.GetFullPath(languageRoot)) == Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar) &&
+    Path.GetFileName(languageRoot).StartsWith("keisai-language-", StringComparison.Ordinal))
+    return EnglishTest.Run(languageRoot, languageStep);
+if (args is ["--manual-images", "en" or "ja"]) return ManualImages.Run(args[1]);
+if (args is ["--editor-layout", "--test-display", var display]) return VerifyEditorOnDisplay(display);
+if (args is ["--english"]) return EnglishTest.Run();
+System.Globalization.CultureInfo.CurrentUICulture = System.Globalization.CultureInfo.GetCultureInfo("ja-JP");
+if (args is ["--history-preview", var output]) return HistoryPreviewTest.Run(output);
+if (args is ["--append-history-page"]) return AppendHistoryTest.Run();
+if (args is ["--placement-restore", var rootPath, var savedBounds] &&
+    Path.GetDirectoryName(Path.GetFullPath(rootPath)) == Path.GetTempPath().TrimEnd(Path.DirectorySeparatorChar) &&
+    Path.GetFileName(rootPath).StartsWith("keisai-placement-", StringComparison.Ordinal))
+    return PlacementTest.Run(rootPath, Rect.Parse(savedBounds));
+if (args is ["--placement"]) return PlacementTest.Run();
+if (args is ["--storage-ui"] or ["--storage-ui-en"]) return StorageSwitchTest.Run(args[0] == "--storage-ui-en");
+if (args is ["--session-ending"] or ["--session-ending-visible"])
+{
+    return SessionEndingTest.Run(args[0] == "--session-ending");
+}
+
 var width = args.Length > 0 && double.TryParse(args[0], out var requestedWidth) ? requestedWidth : 520;
 var height = args.Length > 1 && double.TryParse(args[1], out var requestedHeight) ? requestedHeight : 620;
 var outputPath = args.Length > 2
@@ -29,6 +50,9 @@ AppRuntimeOptions.EnableTestModeForCurrentProcess(testDataRoot);
 var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
 app.Resources["AppFont"] = new FontFamily("Yu Gothic UI");
 
+var unopened = new NotePageState { RichTextRtfBase64 = Convert.ToBase64String(
+    System.Text.Encoding.ASCII.GetBytes(@"{\rtf1\ansi before \b needle\b0  after}")) };
+new PortableDataService(testDataRoot).Save(new AppState { Pages = [new(), unopened] });
 var window = new MainWindow
 {
     Width = width,
@@ -47,6 +71,9 @@ window.Loaded += async (_, _) =>
 {
     try
     {
+        var ready = Require<RichTextBox>(window, "Editor");
+        using var startupTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (ready.IsReadOnly) await Task.Delay(20, startupTimeout.Token);
         window.Left = 80;
         window.Top = 80;
         window.Width = width;
@@ -60,7 +87,9 @@ window.Loaded += async (_, _) =>
         {
             throw new InvalidOperationException("アプリアイコンが読み込まれていません。");
         }
-        var autoStartCheck = Require<CheckBox>(window, "AutoStartCheck");
+        await VerifyTypingLayout(window, ready);
+        await SettingsTest.VerifyAutoGrow(window, ready, testDataRoot);
+        var autoStartCheck = Require<CheckBox>(SettingsTest.Open(window), "AutoStartCheck");
         if (autoStartCheck.IsChecked == true)
         {
             throw new InvalidOperationException("検証モードで自動起動が有効になっています。");
@@ -88,9 +117,22 @@ window.Loaded += async (_, _) =>
         }
         window.RestoreFromTray();
 
+        await VerifyUnopenedPageSearch(window);
         VerifyDocumentPersistence();
 
         var editor = Require<RichTextBox>(window, "Editor");
+        editor.AppendText("画面復元中の編集");
+        window.HideToTray();
+        window.RestoreFromTray();
+        var data = new PortableDataService(testDataRoot);
+        using var saveTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        while (data.Load().State.GetCurrentPage().PlainText != "画面復元中の編集")
+            await Task.Delay(50, saveTimeout.Token);
+        var storage = Require<Button>(SettingsTest.Open(window), "StorageButton");
+        storage.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        if (storage.ContextMenu?.IsOpen != true) throw new InvalidOperationException("保存先メニューを開けません。");
+        storage.ContextMenu.IsOpen = false;
+        Window.GetWindow(storage).Close();
         VerifyFormattingToolbarSynchronization(window, editor);
         VerifyBulletToolbarSynchronization(window, editor);
         VerifyBulletMarkerNormalization(window, editor);
@@ -101,7 +143,9 @@ window.Loaded += async (_, _) =>
         VerifyClearCharacterFormatting(window, editor);
         VerifySearch(window, editor);
         VerifyPlainTextPaste(window, editor);
-        VerifyPages(window, editor);
+        VerifyPages(window);
+        VerifyTimestamp(window, Require<RichTextBox>(window, "Editor"));
+        editor = Require<RichTextBox>(window, "Editor");
         if (Require<ComboBox>(window, "FontColorCombo").Items.Count != 10)
         {
             throw new InvalidOperationException("文字色が10色ではありません。");
@@ -147,7 +191,10 @@ window.Loaded += async (_, _) =>
         {
             throw new InvalidOperationException("公開スクリーンショットで複数ページ操作を確認できません。");
         }
+        if (args.Contains("--all-pages")) Require<CheckBox>(window, "SearchAllPages").IsChecked = true;
         Require<TextBox>(window, "SearchBox").Text = "14時";
+        using var searchTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (Require<TextBlock>(window, "SearchResultText").Text == "検索中…") await Task.Delay(20, searchTimeout.Token);
         if (!Require<TextBlock>(window, "SearchResultText").Text.Contains("1 / 1", StringComparison.Ordinal))
         {
             throw new InvalidOperationException("公開スクリーンショットで検索結果を確認できません。");
@@ -186,7 +233,7 @@ window.Loaded += async (_, _) =>
     }
     finally
     {
-        window.TryExitApplication();
+        await window.TryExitApplicationAsync();
         app.Shutdown(failure is null ? 0 : 1);
     }
 };
@@ -204,6 +251,36 @@ if (Directory.Exists(testDataRoot))
 }
 return failure is null ? 0 : 1;
     }
+
+static int VerifyEditorOnDisplay(string display)
+{
+    var root = Directory.CreateTempSubdirectory("keisai-editor-").FullName;
+    AppRuntimeOptions.EnableTestModeForCurrentProcess(root);
+    var app = new App();
+    app.InitializeComponent();
+    app.Dispatcher.InvokeAsync(async () =>
+    {
+        var result = 1;
+        try
+        {
+            var window = (MainWindow)app.MainWindow;
+            var editor = Require<RichTextBox>(window, "Editor");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            while (editor.IsReadOnly) await Task.Delay(20, timeout.Token);
+            var monitor = MonitorLayoutService.GetCurrentMonitorGeometries().Single(m => m.Name == display);
+            if (!new Rect(monitor.WorkX, monitor.WorkY, monitor.WorkWidth, monitor.WorkHeight)
+                .Contains(WindowPlacementService.GetNativeBounds(window)))
+                throw new InvalidOperationException("指定した表示領域から外れています。");
+            await VerifyTypingLayout(window, editor);
+            await SettingsTest.VerifyAutoGrow(window, editor, root);
+            Console.WriteLine($"{display}: editor, bullets, settings and automatic height passed");
+            result = 0;
+        }
+        catch (Exception ex) { Console.Error.WriteLine(ex); }
+        finally { app.Shutdown(result); }
+    }, DispatcherPriority.ApplicationIdle);
+    return app.Run();
+}
 
 static Paragraph CreateTitle()
 {
@@ -356,6 +433,33 @@ static void VerifyFormattingToolbarSynchronization(MainWindow window, RichTextBo
     {
         throw new InvalidOperationException("別の範囲へ同じ文字色を続けて適用できません。");
     }
+}
+
+static async Task VerifyTypingLayout(MainWindow window, RichTextBox editor)
+{
+    editor.Document.Blocks.Clear();
+    editor.Document.Blocks.Add(new Paragraph(new Run("あ")));
+    editor.Focus();
+    editor.CaretPosition = ((Paragraph)editor.Document.Blocks.FirstBlock).ContentEnd;
+    EditingCommands.EnterParagraphBreak.Execute(null, editor);
+    editor.CaretPosition.InsertTextInRun("い");
+    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+    editor.UpdateLayout();
+    var first = (Paragraph)editor.Document.Blocks.FirstBlock;
+    var second = (Paragraph)editor.Document.Blocks.LastBlock;
+    static Rect Start(Paragraph p) => p.ContentStart.GetInsertionPosition(LogicalDirection.Forward)
+        .GetCharacterRect(LogicalDirection.Forward);
+    var spacing = Start(second).Top - Start(first).Top;
+    if (Math.Abs(spacing - 30) > 1) throw new InvalidOperationException($"Enter 行間 {spacing} (期待値 30), blocks={editor.Document.Blocks.Count}, first={Start(first)}, last={Start(second)}, margin={second.Margin}");
+    var before = Start(second).Left;
+    editor.CaretPosition = second.ContentEnd;
+    Require<ToggleButton>(window, "BulletButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+    editor.UpdateLayout();
+    var item = editor.CaretPosition.Paragraph!;
+    if (item.Parent is not ListItem) throw new InvalidOperationException("箇条書きに切り替わりません。");
+    var indent = Start(item).Left - before;
+    if (indent < 0 || indent > editor.FontSize + 1)
+        throw new InvalidOperationException($"箇条書きの字下げ {indent} (本文サイズ {editor.FontSize})");
 }
 
 static void VerifyBulletToolbarSynchronization(MainWindow window, RichTextBox editor)
@@ -637,6 +741,25 @@ static void VerifyClearCharacterFormatting(MainWindow window, RichTextBox editor
     }
 }
 
+static async Task VerifyUnopenedPageSearch(MainWindow window)
+{
+    Require<Button>(window, "SearchButton").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+    var scope = Require<CheckBox>(window, "SearchAllPages");
+    scope.IsChecked = true;
+    var search = Require<TextBox>(window, "SearchBox");
+    search.Text = "before";
+    search.Text = "needle";
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    while (Require<TextBlock>(window, "SearchResultText").Text == "検索中…") await Task.Delay(20, timeout.Token);
+    var active = Require<RichTextBox>(window, "Editor");
+    if (active.Selection.Text != "needle" || Require<TextBlock>(window, "PageIndicatorText").Text != "2 / 2" ||
+        active.CanUndo || Require<ComboBox>(window, "SearchPages").Items.Count != 1)
+        throw new InvalidOperationException("未表示の書式付きページで最新の検索語を選択できません。");
+    scope.IsChecked = false;
+    search.Text = string.Empty;
+    Require<Button>(window, "DeletePageButton").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+}
+
 static void VerifySearch(MainWindow window, RichTextBox editor)
 {
     var paragraph = NewParagraph();
@@ -680,7 +803,7 @@ static void VerifySearch(MainWindow window, RichTextBox editor)
     }
 
     paragraph.Inlines.Add(new Run("と罫彩"));
-    if (!Require<TextBlock>(window, "SearchResultText").Text.Contains("1 / 3", StringComparison.Ordinal))
+    if (!Require<TextBlock>(window, "SearchResultText").Text.Contains("3件", StringComparison.Ordinal))
     {
         throw new InvalidOperationException("文書変更後に検索結果を再計算できません。");
     }
@@ -747,8 +870,9 @@ static void VerifyPlainTextPaste(MainWindow window, RichTextBox editor)
     }
 }
 
-static void VerifyPages(MainWindow window, RichTextBox editor)
+static void VerifyPages(MainWindow window)
 {
+    RichTextBox CurrentEditor() => Require<RichTextBox>(window, "Editor");
     var previous = Require<Button>(window, "PreviousPageButton");
     var next = Require<Button>(window, "NextPageButton");
     var add = Require<Button>(window, "AddPageButton");
@@ -774,20 +898,20 @@ static void VerifyPages(MainWindow window, RichTextBox editor)
         Foreground = Brushes.DarkGreen
     };
     first.Inlines.Add(firstRun);
-    editor.Document.Blocks.Clear();
-    editor.Document.Blocks.Add(first);
+    CurrentEditor().Document.Blocks.Clear();
+    CurrentEditor().Document.Blocks.Add(first);
     Require<ToggleButton>(window, "ThemeMint").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-    ResetUndo(editor);
-    editor.Selection.Select(firstRun.ContentEnd, firstRun.ContentEnd);
-    editor.Selection.Text = " 編集";
-    if (!editor.CanUndo)
+    ResetUndo(CurrentEditor());
+    CurrentEditor().Selection.Select(firstRun.ContentEnd, firstRun.ContentEnd);
+    CurrentEditor().Selection.Text = " 編集";
+    if (!CurrentEditor().CanUndo)
     {
         throw new InvalidOperationException("一頁目の編集履歴を作れません。");
     }
 
     add.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
     if (!indicator.Text.Contains("2 / 2", StringComparison.Ordinal) ||
-        !string.IsNullOrWhiteSpace(new TextRange(editor.Document.ContentStart, editor.Document.ContentEnd).Text) ||
+        !string.IsNullOrWhiteSpace(new TextRange(CurrentEditor().Document.ContentStart, CurrentEditor().Document.ContentEnd).Text) ||
         Require<ToggleButton>(window, "ThemeMint").IsChecked != true)
     {
         throw new InvalidOperationException("現在ページの次へ空ページと背景を追加できません。");
@@ -800,22 +924,34 @@ static void VerifyPages(MainWindow window, RichTextBox editor)
         Foreground = Brushes.DarkBlue
     };
     second.Inlines.Add(secondRun);
-    editor.Document.Blocks.Clear();
-    editor.Document.Blocks.Add(second);
+    CurrentEditor().Document.Blocks.Clear();
+    CurrentEditor().Document.Blocks.Add(second);
     Require<ToggleButton>(window, "ThemeSky").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-    ResetUndo(editor);
-    editor.Selection.Select(secondRun.ContentEnd, secondRun.ContentEnd);
-    editor.Selection.Text = " 変更";
+    ResetUndo(CurrentEditor());
+    CurrentEditor().Selection.Select(secondRun.ContentEnd, secondRun.ContentEnd);
+    CurrentEditor().Selection.Text = " 変更";
+    if (!CurrentEditor().CanUndo) throw new InvalidOperationException($"二頁目の入力にUndoがありません。{CurrentEditor().IsUndoEnabled}");
 
     previous.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-    var firstText = new TextRange(editor.Document.ContentStart, editor.Document.ContentEnd).Text;
+    var firstText = new TextRange(CurrentEditor().Document.ContentStart, CurrentEditor().Document.ContentEnd).Text;
     if (!firstText.Contains("一頁だけの本文 編集", StringComparison.Ordinal) ||
         firstText.Contains("二頁だけの本文", StringComparison.Ordinal) ||
         Require<ToggleButton>(window, "ThemeMint").IsChecked != true ||
-        editor.CanUndo || editor.CanRedo)
+        !CurrentEditor().CanUndo || CurrentEditor().CanRedo)
     {
         throw new InvalidOperationException("ページ往復で本文・背景・Undo履歴を独立して保持できません。");
     }
+
+    PressEditorShortcut(CurrentEditor(), Key.Z);
+    if (new TextRange(CurrentEditor().Document.ContentStart, CurrentEditor().Document.ContentEnd).Text.TrimEnd() != "一頁だけの本文" ||
+        !CurrentEditor().CanRedo || CurrentEditor().CanUndo)
+        throw new InvalidOperationException("ページを戻った後に先ほどの入力だけを取り消せません。");
+    next.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+    if (!CurrentEditor().CanUndo) throw new InvalidOperationException("二頁目に初めて戻った時にUndoがありません。");
+    previous.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+    PressEditorShortcut(CurrentEditor(), Key.Y);
+    if (!new TextRange(CurrentEditor().Document.ContentStart, CurrentEditor().Document.ContentEnd).Text.Contains("本文 編集"))
+        throw new InvalidOperationException("ページを往復するとRedoできません。");
 
     var searchPanel = Require<FrameworkElement>(window, "SearchPanel");
     if (searchPanel.Visibility != Visibility.Visible)
@@ -830,14 +966,31 @@ static void VerifyPages(MainWindow window, RichTextBox editor)
         throw new InvalidOperationException("検索が表示中ではないページの本文を対象にしています。");
     }
 
+    if (window.FindName("SearchAllPages") is not CheckBox scope)
+        throw new InvalidOperationException("検索範囲を全ページに切り替えられません。");
+    searchBox.Text = "だけの本文";
+    scope.IsChecked = true;
+    var count = Require<TextBlock>(window, "SearchResultText");
+    if (count.Text != "1 / 2") throw new InvalidOperationException("全ページの一致数が不正です。");
+    var jump = Require<ComboBox>(window, "SearchPages");
+    if (jump.Items.Count != 2) throw new InvalidOperationException("両ページの抜粋を選べません。");
+    jump.SelectedIndex = 1;
+    if (count.Text != "2 / 2" || CurrentEditor().Selection.Text != "だけの本文" || indicator.Text != "2 / 2")
+        throw new InvalidOperationException("別ページの抜粋から一致箇所に移動できません。");
+    Require<Button>(window, "SearchNextButton").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+    if (indicator.Text != "1 / 2" || count.Text != "1 / 2")
+        throw new InvalidOperationException("全ページ検索の末尾から先頭へ移動できません。");
+    scope.IsChecked = false;
+    searchBox.Text = "二頁だけの本文";
+
     next.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-    var secondText = new TextRange(editor.Document.ContentStart, editor.Document.ContentEnd).Text;
+    var secondText = new TextRange(CurrentEditor().Document.ContentStart, CurrentEditor().Document.ContentEnd).Text;
     if (!secondText.Contains("二頁だけの本文 変更", StringComparison.Ordinal) ||
         secondText.Contains("一頁だけの本文", StringComparison.Ordinal) ||
         Require<ToggleButton>(window, "ThemeSky").IsChecked != true ||
-        editor.CanUndo || editor.CanRedo)
+        !CurrentEditor().CanUndo || CurrentEditor().CanRedo)
     {
-        throw new InvalidOperationException("二頁目の本文・背景・Undo履歴を独立して復元できません。");
+        throw new InvalidOperationException($"二頁目を復元できません。本文={secondText} 背景={Require<ToggleButton>(window, "ThemeSky").IsChecked} Undo={CurrentEditor().CanUndo} Redo={CurrentEditor().CanRedo}");
     }
 
     if (searchPanel.Visibility != Visibility.Visible)
@@ -854,14 +1007,14 @@ static void VerifyPages(MainWindow window, RichTextBox editor)
     previous.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
     add.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
     if (!indicator.Text.Contains("2 / 3", StringComparison.Ordinal) ||
-        !string.IsNullOrWhiteSpace(new TextRange(editor.Document.ContentStart, editor.Document.ContentEnd).Text))
+        !string.IsNullOrWhiteSpace(new TextRange(CurrentEditor().Document.ContentStart, CurrentEditor().Document.ContentEnd).Text))
     {
         throw new InvalidOperationException("現在ページ直後への挿入位置が不正です。");
     }
 
     delete.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
     if (!indicator.Text.Contains("2 / 2", StringComparison.Ordinal) ||
-        !new TextRange(editor.Document.ContentStart, editor.Document.ContentEnd).Text.Contains("二頁だけの本文 変更", StringComparison.Ordinal))
+        !new TextRange(CurrentEditor().Document.ContentStart, CurrentEditor().Document.ContentEnd).Text.Contains("二頁だけの本文 変更", StringComparison.Ordinal))
     {
         throw new InvalidOperationException("現在ページを削除後に次のページを表示できません。");
     }
@@ -878,6 +1031,64 @@ static void VerifyPages(MainWindow window, RichTextBox editor)
     }
 
     searchBox.Text = string.Empty;
+}
+
+static void VerifyTimestamp(MainWindow window, RichTextBox editor)
+{
+    var binding = window.CommandBindings.OfType<CommandBinding>().Select(b => b.Command).OfType<RoutedUICommand>()
+        .SingleOrDefault(c => c.InputGestures.OfType<KeyGesture>().Any(g => g.Key == Key.D &&
+            g.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift)));
+    if (binding is null || !binding.CanExecute(null, editor))
+        throw new InvalidOperationException("本文でCtrl+Shift+Dによる日時挿入を実行できません。");
+    if (binding.CanExecute(null, Require<TextBox>(window, "SearchBox")))
+        throw new InvalidOperationException("検索欄で本文への日時挿入が有効です。");
+
+    var run = new Run("前対象後") { FontWeight = FontWeights.Bold };
+    editor.Document.Blocks.Clear();
+    editor.Document.Blocks.Add(new Paragraph(run));
+    ResetUndo(editor);
+    editor.Selection.Select(run.ContentStart.GetPositionAtOffset(1), run.ContentStart.GetPositionAtOffset(3));
+    var before = DateTime.Now;
+    PressEditorShortcut(editor, Key.D, shift: true);
+    var body = new TextRange(editor.Document.ContentStart, editor.Document.ContentEnd).Text.TrimEnd();
+    bool Matches(DateTime time) => body == "前" + time.ToString("yyyy/MM/dd HH:mm", System.Globalization.CultureInfo.InvariantCulture) + "後";
+    if ((!Matches(before) && !Matches(DateTime.Now)) || !editor.Selection.IsEmpty ||
+        new TextRange(editor.CaretPosition, editor.Document.ContentEnd).Text.TrimEnd() != "後")
+        throw new InvalidOperationException("選択位置への日時挿入または挿入後のカーソル位置が不正です。");
+    ApplicationCommands.Undo.Execute(null, editor);
+    if (new TextRange(editor.Document.ContentStart, editor.Document.ContentEnd).Text.TrimEnd() != "前対象後" || editor.CanUndo)
+        throw new InvalidOperationException("日時の挿入を1回で元に戻せません。");
+    editor.CaretPosition = editor.Document.ContentStart.GetInsertionPosition(LogicalDirection.Forward);
+    PressEditorShortcut(editor, Key.D, shift: true);
+    if (!new TextRange(editor.CaretPosition, editor.Document.ContentEnd).Text.TrimEnd().Equals("前対象後") ||
+        new TextRange(editor.Document.ContentStart, editor.CaretPosition).Text.Length != 16)
+        throw new InvalidOperationException("カーソル位置への日時挿入で前後の本文を保持できません。");
+}
+
+// Use the test UI thread's keyboard state and WPF routing. No system-wide input is sent.
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+static extern bool GetKeyboardState(byte[] state);
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+static extern bool SetKeyboardState(byte[] state);
+
+static void PressEditorShortcut(RichTextBox editor, Key key, bool shift = false)
+{
+    editor.Focus();
+    var original = new byte[256];
+    if (!GetKeyboardState(original)) throw new InvalidOperationException("テスト用のキー状態を取得できません。");
+    var keys = new byte[256];
+    keys[0x11] = keys[0xA2] = 0x80; // Control, left Control
+    if (shift) keys[0x10] = keys[0xA0] = 0x80;
+    try
+    {
+        if (!SetKeyboardState(keys)) throw new InvalidOperationException("テスト用のキー状態を設定できません。");
+        editor.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(editor), 0, key)
+            { RoutedEvent = Keyboard.KeyDownEvent });
+    }
+    finally
+    {
+        SetKeyboardState(original);
+    }
 }
 
 static ComboBoxItem FindTaggedItem(ComboBox comboBox, string tag) =>

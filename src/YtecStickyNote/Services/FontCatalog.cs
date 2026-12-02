@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Windows.Markup;
 using System.Windows.Media;
 using YtecStickyNote.Models;
@@ -23,8 +22,8 @@ public static class FontCatalog
 
     private static readonly XmlLanguage[] PreferredLanguages =
     [
-        XmlLanguage.GetLanguage("ja-JP"),
-        XmlLanguage.GetLanguage(CultureInfo.CurrentUICulture.IetfLanguageTag),
+        UiLanguage.DocumentLanguage,
+        XmlLanguage.GetLanguage(UiLanguage.ActiveCulture.IetfLanguageTag),
         XmlLanguage.GetLanguage("en-US")
     ];
 
@@ -34,7 +33,7 @@ public static class FontCatalog
     {
         ArgumentNullException.ThrowIfNull(families);
 
-        var comparer = StringComparer.Create(CultureInfo.GetCultureInfo("ja-JP"), ignoreCase: true);
+        var comparer = StringComparer.Create(UiLanguage.ActiveCulture, ignoreCase: true);
         return families
             .Where(family => !string.IsNullOrWhiteSpace(family.Source))
             .GroupBy(family => family.Source, StringComparer.OrdinalIgnoreCase)

@@ -76,6 +76,50 @@ public static class WindowPlacementService
             SwpNoZOrder | SwpNoActivate);
     }
 
+    public static Rect? GetAnchorBounds(MonitorGeometry monitor, Size logicalSize, Size minimum, int position)
+    {
+        if ((uint)position >= 9) throw new ArgumentOutOfRangeException(nameof(position));
+        var scale = monitor.ScaleMilli / 1000d;
+        if (scale <= 0 || monitor.WorkWidth < Math.Ceiling(minimum.Width * scale) ||
+            monitor.WorkHeight < Math.Ceiling(minimum.Height * scale)) return null;
+
+        var width = Math.Clamp(Math.Round(logicalSize.Width * scale), Math.Ceiling(minimum.Width * scale), monitor.WorkWidth);
+        var height = Math.Clamp(Math.Round(logicalSize.Height * scale), Math.Ceiling(minimum.Height * scale), monitor.WorkHeight);
+        static double Offset(double spare, int alignment) =>
+            alignment switch { 0 => 0, 1 => Math.Floor(spare / 2), _ => spare };
+        return new Rect(monitor.WorkX + Offset(monitor.WorkWidth - width, position % 3),
+            monitor.WorkY + Offset(monitor.WorkHeight - height, position / 3), width, height);
+    }
+
+    public static Rect GetNativeBounds(Window window) =>
+        GetWindowRect(new WindowInteropHelper(window).Handle, out var bounds) ? bounds.ToRect() : Rect.Empty;
+
+    public static bool TryRestoreDesktopBounds(Window window, DesktopBounds saved)
+    {
+        var bounds = new Rect(saved.X, saved.Y, saved.Width, saved.Height);
+        var areas = MonitorLayoutService.GetCurrentMonitorGeometries()
+            .Select(m => new Rect(m.WorkX, m.WorkY, m.WorkWidth, m.WorkHeight));
+        var work = areas.MaxBy(area =>
+        {
+            var overlap = Rect.Intersect(area, bounds);
+            return overlap.IsEmpty ? 0 : overlap.Width * overlap.Height;
+        });
+        return work.IntersectsWith(bounds) && TryApplyBounds(window, ConstrainToWorkArea(bounds, work));
+    }
+
+    public static bool TryApplyBounds(Window window, Rect bounds)
+    {
+        var hwnd = new WindowInteropHelper(window).Handle;
+        // Crossing a DPI boundary can cause WPF to apply Windows' suggested rectangle during the first move.
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            if (!SetWindowPos(hwnd, IntPtr.Zero, (int)bounds.X, (int)bounds.Y, (int)bounds.Width, (int)bounds.Height,
+                SwpNoZOrder | SwpNoActivate)) return false;
+            if (GetNativeBounds(window) == bounds) return true;
+        }
+        return false;
+    }
+
     public static Rect ConstrainToWorkArea(Rect windowBounds, Rect workArea)
     {
         if (!IsFinitePositive(workArea.Width) || !IsFinitePositive(workArea.Height))
